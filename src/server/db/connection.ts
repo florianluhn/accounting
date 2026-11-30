@@ -771,6 +771,8 @@ function migrateBookings(): void {
 					sort_order INTEGER NOT NULL DEFAULT 0,
 					platform_fee_rate REAL NOT NULL DEFAULT 0,
 					withholds_taxes INTEGER NOT NULL DEFAULT 0,
+					posting_debit_account_id INTEGER REFERENCES subledger_accounts(id) ON DELETE SET NULL,
+					posting_credit_account_id INTEGER REFERENCES subledger_accounts(id) ON DELETE SET NULL,
 					created_at INTEGER NOT NULL DEFAULT (unixepoch())
 				)
 			`);
@@ -1654,6 +1656,55 @@ function migrateRepeatingPostings(): void {
 	console.log('✓ Repeating postings ready');
 }
 
+function tableColumnNames(table: string): string[] {
+	const cols = sqlite.exec(`PRAGMA table_info(${table})`);
+	if (cols.length === 0) return [];
+	return cols[0].values.map((col: unknown[]) => String(col[1]));
+}
+
+/**
+ * Account defaults for booking journal lines, and the link from a journal
+ * entry back to the booking it was posted from.
+ * New columns are nullable so existing bookings, platforms, and journal rows
+ * keep working until the owner fills the accounts in.
+ */
+function migrateBookingPostings(): void {
+	try {
+		if (sqliteTableExists('booking_platforms')) {
+			const cols = tableColumnNames('booking_platforms');
+			if (!cols.includes('posting_debit_account_id')) {
+				sqlite.run(
+					'ALTER TABLE booking_platforms ADD COLUMN posting_debit_account_id INTEGER REFERENCES subledger_accounts(id) ON DELETE SET NULL'
+				);
+				console.log('✓ Added posting_debit_account_id to booking_platforms');
+			}
+			if (!cols.includes('posting_credit_account_id')) {
+				sqlite.run(
+					'ALTER TABLE booking_platforms ADD COLUMN posting_credit_account_id INTEGER REFERENCES subledger_accounts(id) ON DELETE SET NULL'
+				);
+				console.log('✓ Added posting_credit_account_id to booking_platforms');
+			}
+		}
+
+		if (sqliteTableExists('journal_entries') && sqliteTableExists('bookings')) {
+			const cols = tableColumnNames('journal_entries');
+			if (!cols.includes('booking_id')) {
+				sqlite.run(
+					'ALTER TABLE journal_entries ADD COLUMN booking_id INTEGER REFERENCES bookings(id) ON DELETE RESTRICT'
+				);
+				console.log('✓ Added booking_id to journal_entries');
+			}
+			sqlite.run(
+				'CREATE INDEX IF NOT EXISTS idx_journal_entries_booking ON journal_entries(booking_id)'
+			);
+		}
+		console.log('✓ Booking posting accounts ready');
+	} catch (error) {
+		console.error('Failed to migrate booking postings:', error);
+		throw error;
+	}
+}
+
 const baseTable = sqlite.exec(
 	"SELECT name FROM sqlite_master WHERE type='table' AND name='journal_entries'"
 );
@@ -1682,6 +1733,7 @@ migrateCheckReference();
 migrateClosedFinancialYears();
 migrateAuth();
 migrateRepeatingPostings();
+migrateBookingPostings();
 
 try {
 	migrateMoneyUnits(sqlite, DATABASE_PATH);

@@ -4,11 +4,15 @@
 		bookingsAPI,
 		customersAPI,
 		attachmentsAPI,
+		subledgerAccountsAPI,
 		type Booking,
 		type BookingPlatform,
 		type BookingConfig,
+		type BookingPostingDraft,
+		type BookingPostingLine,
 		type Customer,
-		type Attachment
+		type Attachment,
+		type SubledgerAccount
 	} from '$lib/api';
 
 	let bookings = $state<Booking[]>([]);
@@ -18,10 +22,26 @@
 		cleaningFee: 0,
 		salesTaxRate: 0,
 		touristTaxRate: 0,
-		websiteAvailabilityPath: ''
+		websiteAvailabilityPath: '',
+		accounts: {
+			guestPayment: { debitAccountId: null, creditAccountId: null },
+			rentalFee: { debitAccountId: null, creditAccountId: null },
+			cleaningFee: { debitAccountId: null, creditAccountId: null },
+			salesTax: { debitAccountId: null, creditAccountId: null },
+			touristTax: { debitAccountId: null, creditAccountId: null }
+		}
 	});
 	let loading = $state(true);
 	let error = $state('');
+	let notice = $state('');
+	let accounts = $state<SubledgerAccount[]>([]);
+	let showPosting = $state(false);
+	let postingLoading = $state(false);
+	let postingSaving = $state(false);
+	let postingError = $state('');
+	let postingDraft = $state<BookingPostingDraft | null>(null);
+	let postingDate = $state('');
+	let postingLines = $state<Array<BookingPostingLine & { debitAccountId: number; creditAccountId: number }>>([]);
 
 	let showModal = $state(false);
 	let editingBooking = $state<Booking | null>(null);
@@ -63,16 +83,20 @@
 		try {
 			loading = true;
 			error = '';
-			const [b, p, c, cfg] = await Promise.all([
+			const [b, p, c, cfg, accountRows] = await Promise.all([
 				bookingsAPI.list(),
 				bookingsAPI.listPlatforms(),
 				customersAPI.list(),
-				bookingsAPI.getConfig()
+				bookingsAPI.getConfig(),
+				subledgerAccountsAPI.list()
 			]);
 			bookings = b;
 			platforms = p;
 			customers = c.sort((a, b) => a.lastName.localeCompare(b.lastName));
 			config = cfg;
+			accounts = accountRows.sort((a, b) =>
+				a.accountNumber.localeCompare(b.accountNumber, undefined, { numeric: true })
+			);
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to load bookings';
 		} finally {
@@ -365,6 +389,95 @@
 		return `Customer #${b.customerId}`;
 	}
 
+	function accountLabel(id: number | null | undefined): string {
+		if (!id) return 'Not set';
+		const account = accounts.find((row) => row.id === id);
+		return account ? `${account.accountNumber} — ${account.name}` : `Account #${id}`;
+	}
+
+	function closePosting() {
+		showPosting = false;
+		postingDraft = null;
+		postingLines = [];
+		postingError = '';
+		postingSaving = false;
+	}
+
+	async function openPosting(b: Booking) {
+		postingError = '';
+		postingDraft = null;
+		postingLines = [];
+		postingDate = '';
+		showPosting = true;
+		postingLoading = true;
+		try {
+			const draft = await bookingsAPI.getPostingDraft(b.id);
+			postingDraft = draft;
+			postingDate = draft.defaultEntryDate ?? '';
+			postingLines = draft.lines.map((line) => ({
+				...line,
+				debitAccountId: line.debitAccountId ?? 0,
+				creditAccountId: line.creditAccountId ?? 0
+			}));
+		} catch (e) {
+			postingError = e instanceof Error ? e.message : 'Could not open the posting';
+		} finally {
+			postingLoading = false;
+		}
+	}
+
+	async function submitPosting() {
+		if (!postingDraft || postingDraft.alreadyPosted) return;
+		postingError = '';
+		if (!postingDate) {
+			postingError = 'Choose a posting date.';
+			return;
+		}
+		if (postingLines.length === 0) {
+			postingError = 'There is nothing to post.';
+			return;
+		}
+		for (const line of postingLines) {
+			const amount = Number(line.amount);
+			if (!(amount > 0)) {
+				postingError = `${line.label} needs an amount greater than zero, or remove the line.`;
+				return;
+			}
+			if (!line.description.trim()) {
+				postingError = `${line.label} needs a description.`;
+				return;
+			}
+			if (!line.debitAccountId || !line.creditAccountId) {
+				postingError = `${line.label} needs a debit account and a credit account.`;
+				return;
+			}
+			if (Number(line.debitAccountId) === Number(line.creditAccountId)) {
+				postingError = `${line.label}: debit and credit accounts must be different.`;
+				return;
+			}
+		}
+		try {
+			postingSaving = true;
+			const result = await bookingsAPI.postEntries(postingDraft.bookingId, {
+				entryDate: postingDate,
+				lines: postingLines.map((line) => ({
+					key: line.key,
+					amount: Number(line.amount),
+					description: line.description.trim(),
+					debitAccountId: Number(line.debitAccountId),
+					creditAccountId: Number(line.creditAccountId)
+				}))
+			});
+			notice = `Posted ${result.count} journal entr${result.count === 1 ? 'y' : 'ies'} for this booking.`;
+			closePosting();
+			await loadAll();
+		} catch (e) {
+			postingError = e instanceof Error ? e.message : 'Could not post the entries';
+		} finally {
+			postingSaving = false;
+		}
+	}
+
 	let syncing = $state(false);
 	let syncMessage = $state('');
 	let syncSuccess = $state(false);
@@ -585,12 +698,18 @@
 	<div class="mb-8">
 		<p class="section-label mb-2">Hospitality</p>
 		<h1 class="page-title">Bookings</h1>
-		<p class="page-subtitle">Overnight stays and platform bookings. These figures are operational and are not posted to the general ledger.</p>
+		<p class="page-subtitle">Overnight stays and platform bookings. Post a booking's guest payment, rental fee, cleaning fee, taxes, and platform fee to the journal in one step.</p>
 	</div>
 
 	{#if error}
 		<div class="alert alert-error mb-6">
 			<span>{error}</span>
+		</div>
+	{/if}
+	{#if notice}
+		<div class="alert alert-success mb-6">
+			<span>{notice}</span>
+			<button class="btn btn-ghost btn-sm" type="button" onclick={() => (notice = '')}>Dismiss</button>
 		</div>
 	{/if}
 
@@ -819,7 +938,13 @@
 									<td class="font-mono">{formatMoney(b.rentalFee)}</td>
 									<td class="font-mono">{b.nights > 0 ? formatMoney(b.rentalFee / b.nights) : '-'}</td>
 									<td>
-										<div class="flex gap-2">
+										<div class="flex flex-wrap gap-2 items-center">
+											{#if (b.postedEntryCount ?? 0) > 0}
+												<span class="badge badge-success badge-sm">Posted</span>
+											{/if}
+											<button class="btn btn-sm btn-ghost" type="button" onclick={() => openPosting(b)}>
+												{(b.postedEntryCount ?? 0) > 0 ? 'View entries' : 'Post entries'}
+											</button>
 											{#if canEdit()}<button class="btn btn-sm btn-ghost" onclick={() => openEdit(b)}>Edit</button>{/if}
 											{#if canDelete()}<button class="btn btn-sm btn-ghost text-error" onclick={() => handleDelete(b.id)}>Delete</button>{/if}
 										</div>
@@ -1039,5 +1164,150 @@
 		</form>
 	</div>
 	<div class="modal-backdrop" onclick={closeModal}></div>
+</div>
+{/if}
+
+{#if showPosting}
+<div class="modal modal-open">
+	<div class="modal-box max-w-5xl">
+		<h3 class="font-bold text-lg">Post entries for booking</h3>
+		{#if postingLoading}
+			<div class="flex justify-center py-8">
+				<span class="loading loading-spinner loading-lg"></span>
+			</div>
+		{:else if postingDraft}
+			<p class="text-sm py-1">
+				{postingDraft.customerName} · {postingDraft.platformName} · {formatDate(postingDraft.checkInDate)} to {formatDate(postingDraft.checkOutDate)}
+			</p>
+			{#if postingDraft.alreadyPosted}
+				<div class="alert alert-info my-3">
+					<span>Journal entries were already posted for this booking. Delete those journal entries before posting it again.</span>
+				</div>
+				<div class="overflow-x-auto">
+					<table class="table table-sm">
+						<thead>
+							<tr>
+								<th>Date</th>
+								<th>Description</th>
+								<th>Debit</th>
+								<th>Credit</th>
+								<th class="text-right">Amount</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each postingDraft.postedEntries as entry (entry.id)}
+								<tr>
+									<td>{formatDate(String(entry.entryDate).slice(0, 10))}</td>
+									<td>{entry.description}</td>
+									<td>{accountLabel(entry.debitAccountId)}</td>
+									<td>{accountLabel(entry.creditAccountId)}</td>
+									<td class="text-right font-mono">{formatMoney(entry.amount)}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{:else}
+				<p class="text-sm text-base-content/70">
+					Accounts start from Settings and this platform. Changes here apply only to this posting. Each line becomes its own journal entry.
+				</p>
+				{#if !postingDraft.amountsMatch}
+					<div class="alert alert-warning my-3 text-sm">
+						<span>
+							Total paid ({formatMoney(postingDraft.totalPaid)}) does not equal rental + cleaning + sales tax + tourist tax + platform fee ({formatMoney(postingDraft.componentTotal)}). Check the amounts before posting.
+						</span>
+					</div>
+				{/if}
+				{#if postingError}
+					<div class="alert alert-error my-3 text-sm"><span>{postingError}</span></div>
+				{/if}
+				<label class="form-control w-full max-w-xs my-3">
+					<span class="label-text">Posting date</span>
+					<input class="input input-bordered" type="date" bind:value={postingDate} required />
+					<span class="label-text-alt text-base-content/60">
+						{#if postingDraft.defaultEntryDate}
+							Defaults to the check-in date.
+						{:else}
+							This booking has no usable check-in date. Choose a date. It will not be filled in for you.
+						{/if}
+					</span>
+				</label>
+				{#if postingLines.length === 0}
+					<p class="text-sm py-2">Every amount on this booking is zero, so there is nothing to post.</p>
+				{:else}
+					<div class="max-h-[50vh] overflow-y-auto space-y-3">
+						{#each postingLines as line (line.key)}
+							<div class="rounded-box border border-base-300 p-3">
+								<div class="flex items-center justify-between gap-2 mb-2">
+									<div class="font-medium">{line.label}</div>
+									<button
+										class="btn btn-ghost btn-xs text-error"
+										type="button"
+										onclick={() => (postingLines = postingLines.filter((row) => row.key !== line.key))}
+									>
+										Remove
+									</button>
+								</div>
+								<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
+									<label class="form-control md:col-span-2 xl:col-span-1">
+										<span class="label-text text-xs">Description</span>
+										<input class="input input-bordered input-sm w-full" bind:value={line.description} />
+									</label>
+									<label class="form-control">
+										<span class="label-text text-xs">Debit</span>
+										<select class="select select-bordered select-sm w-full" bind:value={line.debitAccountId}>
+											<option value={0}>Select account</option>
+											{#each accounts as account (account.id)}
+												<option value={account.id}>{account.accountNumber} — {account.name}</option>
+											{/each}
+										</select>
+									</label>
+									<label class="form-control">
+										<span class="label-text text-xs">Credit</span>
+										<select class="select select-bordered select-sm w-full" bind:value={line.creditAccountId}>
+											<option value={0}>Select account</option>
+											{#each accounts as account (account.id)}
+												<option value={account.id}>{account.accountNumber} — {account.name}</option>
+											{/each}
+										</select>
+									</label>
+									<label class="form-control">
+										<span class="label-text text-xs">Amount</span>
+										<input class="input input-bordered input-sm w-full" type="number" step="0.01" min="0.01" bind:value={line.amount} />
+									</label>
+								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+				{#if postingDraft.omitted.length > 0}
+					<ul class="text-xs text-base-content/60 mt-3 space-y-1">
+						{#each postingDraft.omitted as skipped (skipped.key)}
+							<li>{skipped.label}: {skipped.reason}.</li>
+						{/each}
+					</ul>
+				{/if}
+			{/if}
+		{:else if postingError}
+			<div class="alert alert-error my-3"><span>{postingError}</span></div>
+		{/if}
+		<div class="modal-action">
+			<button class="btn" type="button" onclick={closePosting}>Close</button>
+			{#if postingDraft && !postingDraft.alreadyPosted}
+				<button
+					class="btn btn-primary"
+					type="button"
+					disabled={postingSaving || postingLines.length === 0}
+					onclick={submitPosting}
+				>
+					{#if postingSaving}
+						<span class="loading loading-spinner loading-sm"></span>
+					{/if}
+					Post entries
+				</button>
+			{/if}
+		</div>
+	</div>
+	<button type="button" class="modal-backdrop" onclick={closePosting} aria-label="Close"></button>
 </div>
 {/if}

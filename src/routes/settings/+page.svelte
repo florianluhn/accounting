@@ -8,6 +8,7 @@
 		settingsAPI,
 		bookingsAPI,
 		type BookingConfig,
+		type BookingAccountPair,
 		type BookingPlatform,
 		journalEntriesAPI,
 		subledgerAccountsAPI,
@@ -66,12 +67,31 @@
 	});
 
 	// Booking settings state
+	function emptyAccountPair(): BookingAccountPair {
+		return { debitAccountId: null, creditAccountId: null };
+	}
+
 	let bookingConfig = $state<BookingConfig>({
 		cleaningFee: 0,
 		salesTaxRate: 0,
 		touristTaxRate: 0,
-		websiteAvailabilityPath: ''
+		websiteAvailabilityPath: '',
+		accounts: {
+			guestPayment: emptyAccountPair(),
+			rentalFee: emptyAccountPair(),
+			cleaningFee: emptyAccountPair(),
+			salesTax: emptyAccountPair(),
+			touristTax: emptyAccountPair()
+		}
 	});
+	let bookingAccounts = $state({
+		guestPayment: { debitAccountId: 0, creditAccountId: 0 },
+		rentalFee: { debitAccountId: 0, creditAccountId: 0 },
+		cleaningFee: { debitAccountId: 0, creditAccountId: 0 },
+		salesTax: { debitAccountId: 0, creditAccountId: 0 },
+		touristTax: { debitAccountId: 0, creditAccountId: 0 }
+	});
+	let bookingAccountChoices = $state<SubledgerAccount[]>([]);
 	let bookingConfigSaving = $state(false);
 	let bookingPlatforms = $state<BookingPlatform[]>([]);
 	let newPlatformName = $state('');
@@ -79,6 +99,8 @@
 	let editingPlatformName = $state('');
 	let editingPlatformFeeRate = $state(0);
 	let editingPlatformWithholdsTaxes = $state(false);
+	let editingPlatformDebit = $state(0);
+	let editingPlatformCredit = $state(0);
 
 	// Year-end close / open
 	let closedYears = $state<ClosedFinancialYear[]>([]);
@@ -180,10 +202,54 @@
 		}
 	}
 
+	function accountChoice(id: number | null | undefined): number {
+		return id && id > 0 ? id : 0;
+	}
+
+	function applyBookingAccounts(config: BookingConfig) {
+		bookingAccounts = {
+			guestPayment: {
+				debitAccountId: accountChoice(config.accounts?.guestPayment?.debitAccountId),
+				creditAccountId: accountChoice(config.accounts?.guestPayment?.creditAccountId)
+			},
+			rentalFee: {
+				debitAccountId: accountChoice(config.accounts?.rentalFee?.debitAccountId),
+				creditAccountId: accountChoice(config.accounts?.rentalFee?.creditAccountId)
+			},
+			cleaningFee: {
+				debitAccountId: accountChoice(config.accounts?.cleaningFee?.debitAccountId),
+				creditAccountId: accountChoice(config.accounts?.cleaningFee?.creditAccountId)
+			},
+			salesTax: {
+				debitAccountId: accountChoice(config.accounts?.salesTax?.debitAccountId),
+				creditAccountId: accountChoice(config.accounts?.salesTax?.creditAccountId)
+			},
+			touristTax: {
+				debitAccountId: accountChoice(config.accounts?.touristTax?.debitAccountId),
+				creditAccountId: accountChoice(config.accounts?.touristTax?.creditAccountId)
+			}
+		};
+	}
+
+	function accountIdOrNull(id: number): number | null {
+		return id > 0 ? id : null;
+	}
+
+	function accountLabel(id: number | null | undefined): string {
+		if (!id) return 'Not set';
+		const account = bookingAccountChoices.find((row) => row.id === id);
+		return account ? `${account.accountNumber} — ${account.name}` : `Account #${id}`;
+	}
+
 	async function loadBookingSettings() {
 		try {
 			bookingConfig = await bookingsAPI.getConfig();
+			applyBookingAccounts(bookingConfig);
 			bookingPlatforms = await bookingsAPI.listPlatforms();
+			const rows = await subledgerAccountsAPI.list();
+			bookingAccountChoices = rows.sort((a, b) =>
+				a.accountNumber.localeCompare(b.accountNumber, undefined, { numeric: true })
+			);
 		} catch (e) {
 			console.error('Failed to load booking settings:', e);
 		}
@@ -192,7 +258,36 @@
 	async function saveBookingConfig() {
 		try {
 			bookingConfigSaving = true;
-			bookingConfig = await bookingsAPI.updateConfig(bookingConfig);
+			error = '';
+			bookingConfig = await bookingsAPI.updateConfig({
+				cleaningFee: Number(bookingConfig.cleaningFee) || 0,
+				salesTaxRate: Number(bookingConfig.salesTaxRate) || 0,
+				touristTaxRate: Number(bookingConfig.touristTaxRate) || 0,
+				websiteAvailabilityPath: bookingConfig.websiteAvailabilityPath,
+				accounts: {
+					guestPayment: {
+						debitAccountId: accountIdOrNull(bookingAccounts.guestPayment.debitAccountId),
+						creditAccountId: accountIdOrNull(bookingAccounts.guestPayment.creditAccountId)
+					},
+					rentalFee: {
+						debitAccountId: accountIdOrNull(bookingAccounts.rentalFee.debitAccountId),
+						creditAccountId: accountIdOrNull(bookingAccounts.rentalFee.creditAccountId)
+					},
+					cleaningFee: {
+						debitAccountId: accountIdOrNull(bookingAccounts.cleaningFee.debitAccountId),
+						creditAccountId: accountIdOrNull(bookingAccounts.cleaningFee.creditAccountId)
+					},
+					salesTax: {
+						debitAccountId: accountIdOrNull(bookingAccounts.salesTax.debitAccountId),
+						creditAccountId: accountIdOrNull(bookingAccounts.salesTax.creditAccountId)
+					},
+					touristTax: {
+						debitAccountId: accountIdOrNull(bookingAccounts.touristTax.debitAccountId),
+						creditAccountId: accountIdOrNull(bookingAccounts.touristTax.creditAccountId)
+					}
+				}
+			});
+			applyBookingAccounts(bookingConfig);
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to save booking config';
 		} finally {
@@ -217,6 +312,8 @@
 		editingPlatformName = p.name;
 		editingPlatformFeeRate = p.platformFeeRate ?? 0;
 		editingPlatformWithholdsTaxes = p.withholdsTaxes ?? false;
+		editingPlatformDebit = accountChoice(p.postingDebitAccountId);
+		editingPlatformCredit = accountChoice(p.postingCreditAccountId);
 	}
 
 	async function saveEditPlatform() {
@@ -224,15 +321,20 @@
 		const name = editingPlatformName.trim();
 		if (!name) return;
 		try {
+			error = '';
 			await bookingsAPI.updatePlatform(editingPlatformId, {
 				name,
 				platformFeeRate: editingPlatformFeeRate,
-				withholdsTaxes: editingPlatformWithholdsTaxes
+				withholdsTaxes: editingPlatformWithholdsTaxes,
+				postingDebitAccountId: accountIdOrNull(editingPlatformDebit),
+				postingCreditAccountId: accountIdOrNull(editingPlatformCredit)
 			});
 			editingPlatformId = null;
 			editingPlatformName = '';
 			editingPlatformFeeRate = 0;
 			editingPlatformWithholdsTaxes = false;
+			editingPlatformDebit = 0;
+			editingPlatformCredit = 0;
 			bookingPlatforms = await bookingsAPI.listPlatforms();
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to update platform';
@@ -1262,29 +1364,84 @@
 	{#if modules.bookings}
 	<div class="card bg-base-100 shadow-xl mb-6">
 		<div class="card-body">
-			<h2 class="card-title mb-1">Booking Settings</h2>
-			<p class="text-sm text-base-content/60 mb-4">Default values and tax rates used when calculating bookings. Individual bookings can override any value.</p>
+			{#snippet accountSelect(label: string, value: number, setValue: (id: number) => void)}
+				<label class="form-control">
+					<div class="label"><span class="label-text">{label}</span></div>
+					<select
+						class="select select-bordered"
+						{value}
+						onchange={(e) => setValue(Number(e.currentTarget.value))}
+					>
+						<option value={0}>Select account</option>
+						{#each bookingAccountChoices as account (account.id)}
+							<option value={account.id}>{account.accountNumber} — {account.name}</option>
+						{/each}
+					</select>
+				</label>
+			{/snippet}
 
-			<div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-				<div class="form-control">
-					<label class="label"><span class="label-text">Default Cleaning Fee ($)</span></label>
-					<input type="number" step="0.01" min="0" class="input input-bordered" bind:value={bookingConfig.cleaningFee} />
+			<h2 class="card-title mb-1">Booking Settings</h2>
+			<p class="text-sm text-base-content/60 mb-4">
+				Default amounts and the debit and credit accounts used when you post a booking. A one-off change in the posting popup does not change these defaults.
+			</p>
+
+			<div class="space-y-4 mb-4">
+				<div class="bg-base-200 rounded-box p-4">
+					<div class="font-medium">Guest payment</div>
+					<p class="text-xs text-base-content/60 mb-3">The total the customer paid. There is no default amount; each booking uses its own total.</p>
+					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+						{@render accountSelect('Debit account', bookingAccounts.guestPayment.debitAccountId, (id) => (bookingAccounts.guestPayment.debitAccountId = id))}
+						{@render accountSelect('Credit account', bookingAccounts.guestPayment.creditAccountId, (id) => (bookingAccounts.guestPayment.creditAccountId = id))}
+					</div>
+				</div>
+				<div class="bg-base-200 rounded-box p-4">
+					<div class="font-medium">Rental fee</div>
+					<p class="text-xs text-base-content/60 mb-3">Total paid minus cleaning, sales tax, tourist tax, and the platform fee. Calculated on each booking.</p>
+					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+						{@render accountSelect('Debit account', bookingAccounts.rentalFee.debitAccountId, (id) => (bookingAccounts.rentalFee.debitAccountId = id))}
+						{@render accountSelect('Credit account', bookingAccounts.rentalFee.creditAccountId, (id) => (bookingAccounts.rentalFee.creditAccountId = id))}
+					</div>
+				</div>
+				<div class="bg-base-200 rounded-box p-4">
+					<div class="font-medium">Cleaning fee</div>
+					<div class="form-control max-w-xs mb-3">
+						<label class="label"><span class="label-text">Default cleaning fee ($)</span></label>
+						<input type="number" step="0.01" min="0" class="input input-bordered" bind:value={bookingConfig.cleaningFee} />
+					</div>
+					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+						{@render accountSelect('Debit account', bookingAccounts.cleaningFee.debitAccountId, (id) => (bookingAccounts.cleaningFee.debitAccountId = id))}
+						{@render accountSelect('Credit account', bookingAccounts.cleaningFee.creditAccountId, (id) => (bookingAccounts.cleaningFee.creditAccountId = id))}
+					</div>
+				</div>
+				<div class="bg-base-200 rounded-box p-4">
+					<div class="font-medium">Sales tax</div>
+					<div class="form-control max-w-xs mb-3">
+						<label class="label">
+							<span class="label-text">Sales tax rate (%)</span>
+							<span class="label-text-alt text-xs text-base-content/50">e.g. 7 for 7%</span>
+						</label>
+						<input type="number" step="0.001" min="0" class="input input-bordered" bind:value={bookingConfig.salesTaxRate} />
+					</div>
+					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+						{@render accountSelect('Debit account', bookingAccounts.salesTax.debitAccountId, (id) => (bookingAccounts.salesTax.debitAccountId = id))}
+						{@render accountSelect('Credit account', bookingAccounts.salesTax.creditAccountId, (id) => (bookingAccounts.salesTax.creditAccountId = id))}
+					</div>
+				</div>
+				<div class="bg-base-200 rounded-box p-4">
+					<div class="font-medium">Tourist tax</div>
+					<div class="form-control max-w-xs mb-3">
+						<label class="label">
+							<span class="label-text">Tourist tax rate (%)</span>
+							<span class="label-text-alt text-xs text-base-content/50">e.g. 5 for 5%</span>
+						</label>
+						<input type="number" step="0.001" min="0" class="input input-bordered" bind:value={bookingConfig.touristTaxRate} />
+					</div>
+					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+						{@render accountSelect('Debit account', bookingAccounts.touristTax.debitAccountId, (id) => (bookingAccounts.touristTax.debitAccountId = id))}
+						{@render accountSelect('Credit account', bookingAccounts.touristTax.creditAccountId, (id) => (bookingAccounts.touristTax.creditAccountId = id))}
+					</div>
 				</div>
 				<div class="form-control">
-					<label class="label">
-						<span class="label-text">Sales Tax Rate (%)</span>
-						<span class="label-text-alt text-xs text-base-content/50">e.g. 7 for 7%</span>
-					</label>
-					<input type="number" step="0.001" min="0" class="input input-bordered" bind:value={bookingConfig.salesTaxRate} />
-				</div>
-				<div class="form-control">
-					<label class="label">
-						<span class="label-text">Tourist Tax Rate (%)</span>
-						<span class="label-text-alt text-xs text-base-content/50">e.g. 5 for 5%</span>
-					</label>
-					<input type="number" step="0.001" min="0" class="input input-bordered" bind:value={bookingConfig.touristTaxRate} />
-				</div>
-				<div class="form-control sm:col-span-2">
 					<label class="label">
 						<span class="label-text">Website Availability File Path</span>
 						<span class="label-text-alt text-xs text-base-content/50">Where "Sync to Website" writes; ~ is expanded to home</span>
@@ -1302,7 +1459,7 @@
 			<div class="divider"></div>
 
 			<h3 class="font-semibold mb-2">Booking Platforms</h3>
-			<p class="text-sm text-base-content/60 mb-4">Configure the platforms that appear in the dropdown when creating a booking.</p>
+			<p class="text-sm text-base-content/60 mb-4">Configure the platforms that appear in the dropdown when creating a booking, and the accounts used for that platform's fee posting.</p>
 
 			<div class="space-y-2 mb-4">
 				{#each bookingPlatforms as platform (platform.id)}
@@ -1325,12 +1482,16 @@
 									</label>
 								</div>
 							</div>
+							<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
+								{@render accountSelect('Fee debit account', editingPlatformDebit, (id) => (editingPlatformDebit = id))}
+								{@render accountSelect('Fee credit account', editingPlatformCredit, (id) => (editingPlatformCredit = id))}
+							</div>
 							<div class="flex gap-2 justify-end">
 								<button class="btn btn-sm btn-primary" onclick={saveEditPlatform}>Save</button>
 								<button class="btn btn-sm btn-ghost" onclick={() => { editingPlatformId = null; }}>Cancel</button>
 							</div>
 						{:else}
-							<div class="flex items-center justify-between">
+							<div class="flex items-center justify-between gap-3">
 								<div class="flex-1">
 									<div class="font-medium">{platform.name}</div>
 									<div class="text-xs text-base-content/60 mt-1">
@@ -1338,6 +1499,9 @@
 										{#if platform.withholdsTaxes}
 											· <span class="badge badge-sm badge-info">Withholds Taxes</span>
 										{/if}
+									</div>
+									<div class="text-xs text-base-content/60 mt-1">
+										Posting accounts: {accountLabel(platform.postingDebitAccountId)} / {accountLabel(platform.postingCreditAccountId)}
 									</div>
 								</div>
 								<div class="flex gap-2">
