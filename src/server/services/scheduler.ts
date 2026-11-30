@@ -144,6 +144,8 @@ export function initializeScheduler(): void {
 	console.log(`   Schedule: ${CONFIG.BACKUP_CRON}`);
 	console.log(`   Retention: ${CONFIG.BACKUP_RETENTION_DAYS} days`);
 
+	console.log(`   NAS folder: ${CONFIG.BACKUP_NAS_FOLDER}`);
+	console.log(`   Mount point: ${CONFIG.BACKUP_NAS_MOUNT_POINT}`);
 	if (!CONFIG.BACKUP_NAS_USERNAME || !CONFIG.BACKUP_NAS_PASSWORD) {
 		console.log('   ⚠ NAS credentials not configured - backups will be local only');
 	} else {

@@ -1,11 +1,15 @@
+import { config as loadEnv } from 'dotenv';
 import initSqlJs from 'sql.js';
 import { drizzle } from 'drizzle-orm/sql-js';
 import * as schema from '../src/server/db/schema.js';
 import { currencies } from '../src/server/db/schema.js';
 import { eq } from 'drizzle-orm';
-import { readFile, writeFile } from 'fs/promises';
+import { readFile } from 'fs/promises';
 import { resolve } from 'path';
 import { existsSync } from 'fs';
+import { acquireDatabaseLock, atomicWriteDatabase, releaseDatabaseLock } from '../src/server/db/db-file.js';
+
+loadEnv();
 
 const DATABASE_PATH = resolve(process.env.DATABASE_PATH || './data/accounting.db');
 
@@ -21,6 +25,9 @@ async function seed() {
 			console.error('❌ Database file not found. Run npm run migrate first.');
 			process.exit(1);
 		}
+
+		process.on('exit', () => releaseDatabaseLock(DATABASE_PATH));
+		acquireDatabaseLock(DATABASE_PATH);
 
 		const buffer = await readFile(DATABASE_PATH);
 		console.log(`Loading database from ${DATABASE_PATH}, file size: ${buffer.byteLength} bytes`);
@@ -64,16 +71,8 @@ async function seed() {
 		console.log('Data in export:', JSON.stringify(testResult, null, 2));
 		testDb.close();
 
-		// Write to file
-		await writeFile(DATABASE_PATH, data);
+		await atomicWriteDatabase(DATABASE_PATH, data);
 		console.log(`✓ Database saved to ${DATABASE_PATH}`);
-
-		// Force file system sync
-		const fs = await import('fs');
-		const fd = fs.openSync(DATABASE_PATH, 'r+');
-		fs.fsyncSync(fd);
-		fs.closeSync(fd);
-		console.log('✓ File system synced');
 
 		// Wait a moment for FS to settle
 		await new Promise(resolve => setTimeout(resolve, 500));

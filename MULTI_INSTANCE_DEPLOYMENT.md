@@ -128,6 +128,11 @@ pm2 save
 | `PM2_BACKEND_NAME` | PM2 backend process name | `personal-accounting-backend` |
 | `PM2_FRONTEND_NAME` | PM2 frontend process name | `personal-accounting-frontend` |
 | `LOG_DIR` | Log files directory | `./logs/personal` |
+| `BACKUP_NAS_FOLDER` | Directory on the NAS share. Must differ per copy | `Finanzen/Finanzplanung/Pi_Backup/Personal` |
+| `BACKUP_NAS_MOUNT_POINT` | Local CIFS mount used only during a backup. Must differ per copy | `/mnt/nas_backup-personal-accounting-backend` |
+| `PM2_BACKEND_NAME` | Also used to build the mount point and NAS folder when those are unset | `personal-accounting-backend` |
+
+If `BACKUP_NAS_MOUNT_POINT` is unset, the backend uses `/mnt/nas_backup-<PM2_BACKEND_NAME>`. If `BACKUP_NAS_FOLDER` is unset, it uses `accounting-backups-<PM2_BACKEND_NAME>`. The previous mount point `/mnt/nas_backup` and folder `accounting-backups` were shared, so nightly backups on a machine with several copies failed with `target is busy`. Set both values in each `.env` when you want a specific NAS directory. The sudoers rules must allow `mkdir`, `mount`, `umount`, and `umount -l` on every mount point. The exact lines are in [BACKUP.md](BACKUP.md).
 
 ### Optional Branding Settings
 
@@ -195,24 +200,31 @@ rm -rf ~/accounting-personal
 
 ## Updating an Instance
 
+`scripts/update.sh` stops **only this copy's backend** before it runs migrations, waits until `accounting.db.lock` is gone or the pid inside it is dead, then applies migrations and reloads PM2. The migration script refuses to open a database whose lock is held by a live process, so it cannot replace a file the running server still has in memory.
+
+Run it from that copy's directory so it reads that copy's `.env`:
+
 ```bash
-cd ~/accounting-personal  # or ~/accounting-business
-
-# Pull latest changes
-git pull
-
-# Install any new dependencies
-pnpm install
-
-# Run migrations (if any)
-pnpm run migrate
-
-# Rebuild
-pnpm run build
-
-# Restart PM2 processes
-pm2 restart personal-accounting-backend personal-accounting-frontend
+cd ~/accounting-personal  # or ~/accounting-business, or ~/KofC/accounting
+./scripts/update.sh
 ```
+
+Copies that still install with pnpm, and do not have `package-lock.json`, should stop the backend first and migrate only after it has exited:
+
+```bash
+cd ~/accounting-personal
+pm2 stop personal-accounting-backend
+# wait until this is empty or the pid is dead:
+# cat data/personal/accounting.db.lock
+pnpm install
+pnpm run build
+NODE_ENV=production npx tsx scripts/apply-migrations.ts
+pm2 startOrReload ecosystem.config.cjs --update-env
+```
+
+Do not run `pnpm run migrate` or `scripts/apply-migrations.ts` while that copy's backend is running. Both take the same lock and will exit with an error that names the holding pid. `create-admin` does the same, because it writes the database file.
+
+A second backend for the same `DATABASE_PATH` (for example `start-backend.sh` while PM2 still has the port) exits immediately with `Refusing to start: database ... is already open by process <pid>`. It does not load or save the file. A lock whose pid is not running is stale and is replaced on the next start. The lock is removed when the process exits.
 
 ## Troubleshooting
 

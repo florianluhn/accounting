@@ -1588,6 +1588,7 @@
 						<div><span class="font-semibold">NAS Host:</span> {backupStatus.config.nasHost}</div>
 						<div><span class="font-semibold">NAS Share:</span> {backupStatus.config.nasShare}</div>
 						<div><span class="font-semibold">NAS Folder:</span> {backupStatus.config.nasFolder}</div>
+						<div><span class="font-semibold">NAS Mount:</span> {backupStatus.config.nasMountPoint}</div>
 						<div><span class="font-semibold">Local Dir:</span> {backupStatus.config.localDir}</div>
 					</div>
 				</div>

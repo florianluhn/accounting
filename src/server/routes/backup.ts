@@ -13,6 +13,7 @@ export default async function backupRoutes(fastify: FastifyInstance) {
 				nasHost: CONFIG.BACKUP_NAS_HOST,
 				nasShare: CONFIG.BACKUP_NAS_SHARE,
 				nasFolder: CONFIG.BACKUP_NAS_FOLDER,
+				nasMountPoint: CONFIG.BACKUP_NAS_MOUNT_POINT,
 				retentionDays: CONFIG.BACKUP_RETENTION_DAYS,
 				localDir: CONFIG.BACKUP_LOCAL_DIR
 			}

@@ -194,6 +194,7 @@ fastify.setErrorHandler((error, request, reply) => {
 // Start Server
 // ========================================
 import { initializeScheduler, shutdownScheduler } from './services/scheduler.js';
+import { closeDatabase, stopAutoSave } from './db/connection.js';
 
 async function start() {
 	const fastify = await buildServer();
@@ -222,15 +223,25 @@ async function start() {
 	}
 }
 
-// Handle graceful shutdown
-const signals = ['SIGINT', 'SIGTERM'];
-signals.forEach((signal) => {
-	process.on(signal, async () => {
+// Save the database before exiting, then drop the lock file from the exit hook.
+// A second signal during shutdown must not start another save.
+let shuttingDown = false;
+for (const signal of ['SIGINT', 'SIGTERM']) {
+	process.on(signal, () => {
+		if (shuttingDown) return;
+		shuttingDown = true;
 		console.log(`\n${signal} received, shutting down gracefully...`);
 		shutdownScheduler();
-		process.exit(0);
+		stopAutoSave();
+		void closeDatabase()
+			.catch((error) => {
+				console.error('Failed to save the database during shutdown:', error);
+			})
+			.finally(() => {
+				process.exit(0);
+			});
 	});
-});
+}
 
 const isDirectRun =
 	process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;

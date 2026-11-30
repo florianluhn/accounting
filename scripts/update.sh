@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Update the accounting app on the Raspberry Pi.
-# Safe to run again. On failure, restores the commit from before this pull,
-# rebuilds that commit, and restarts only the accounting PM2 processes if the rebuild works.
+# Safe to run again. Stops this instance's backend before migrations so a running
+# server cannot overwrite the database. On failure, restores the commit from
+# before this pull, rebuilds that commit, and restarts only the accounting PM2
+# processes if the rebuild works.
 set -u
 
 RED='\033[0;31m'
@@ -15,6 +17,42 @@ die() { printf "${RED}%s${NC}\n" "$*" >&2; exit 1; }
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+
+# Read instance settings from .env without executing it. Values already exported
+# in the environment win, so a caller can still override a single install.
+env_file_value() {
+	local key="$1"
+	local file="$ROOT/.env"
+	[[ -f "$file" ]] || return 0
+	local line
+	line="$(grep -E "^[[:space:]]*${key}=" "$file" | tail -n 1 || true)"
+	[[ -z "$line" ]] && return 0
+	local value="${line#*=}"
+	value="${value#"${value%%[![:space:]]*}"}"
+	value="${value%"${value##*[![:space:]]}"}"
+	if [[ ${#value} -ge 2 && "$value" == \"*\" && "$value" == *\" ]]; then
+		value="${value:1:${#value}-2}"
+	elif [[ ${#value} -ge 2 && "$value" == \'*\' && "$value" == *\' ]]; then
+		value="${value:1:${#value}-2}"
+	fi
+	printf '%s' "$value"
+}
+
+if [[ -z "${PM2_BACKEND_NAME:-}" ]]; then
+	PM2_BACKEND_NAME="$(env_file_value PM2_BACKEND_NAME)"
+fi
+if [[ -z "${PM2_FRONTEND_NAME:-}" ]]; then
+	PM2_FRONTEND_NAME="$(env_file_value PM2_FRONTEND_NAME)"
+fi
+if [[ -z "${DATABASE_PATH:-}" ]]; then
+	DATABASE_PATH="$(env_file_value DATABASE_PATH)"
+fi
+if [[ -z "${ATTACHMENTS_PATH:-}" ]]; then
+	ATTACHMENTS_PATH="$(env_file_value ATTACHMENTS_PATH)"
+fi
+if [[ -z "${BACKEND_PORT:-}" ]]; then
+	BACKEND_PORT="$(env_file_value BACKEND_PORT)"
+fi
 
 BACKEND_NAME="${PM2_BACKEND_NAME:-accounting-backend}"
 FRONTEND_NAME="${PM2_FRONTEND_NAME:-accounting-frontend}"
@@ -91,17 +129,7 @@ trap rollback ERR
 set -e
 info "Log: $LOG_FILE"
 info "Commit before update: $PRE_UPDATE_COMMIT"
-info "Backing up database and attachments to $BACKUP_DIR"
-DB_PATH="${DATABASE_PATH:-$ROOT/data/accounting.db}"
-ATT_PATH="${ATTACHMENTS_PATH:-$ROOT/data/attachments}"
-if [[ -f "$DB_PATH" ]]; then
-	cp -a "$DB_PATH" "$BACKUP_DIR/accounting.db"
-else
-	warn "No database at $DB_PATH yet"
-fi
-if [[ -d "$ATT_PATH" ]]; then
-	cp -a "$ATT_PATH" "$BACKUP_DIR/attachments"
-fi
+info "Database backup is taken after the backend stops, so it includes the shutdown flush."
 
 info "Updating main"
 git fetch origin main
@@ -122,6 +150,57 @@ npm ci
 
 info "Building (Vite builds the browser bundle and the server bundle; both must succeed)"
 npm run build
+
+# The backend is the only process allowed to write the database. Stop it before
+# migrations. apply-migrations.ts also refuses to start while a live pid holds
+# the lock, including an old server that this script failed to stop.
+info "Stopping $BACKEND_NAME so migrations are the only database writer"
+DB_PATH="${DATABASE_PATH:-$ROOT/data/accounting.db}"
+ATT_PATH="${ATTACHMENTS_PATH:-$ROOT/data/attachments}"
+LOCK_PATH="${DB_PATH}.lock"
+if command -v pm2 >/dev/null 2>&1; then
+	pm2 stop "$BACKEND_NAME" || warn "$BACKEND_NAME was not running"
+	online_pid="$(pm2 pid "$BACKEND_NAME" 2>/dev/null | tr -cd '0-9' || true)"
+	if [[ -n "$online_pid" && "$online_pid" != "0" ]] && kill -0 "$online_pid" 2>/dev/null; then
+		warn "$BACKEND_NAME is still running as pid $online_pid. Refusing to migrate while it can write the database."
+		false
+	fi
+else
+	warn "pm2 is not installed; migrations will refuse to run if a live process holds $LOCK_PATH"
+fi
+
+info "Waiting for database lock $LOCK_PATH to clear"
+lock_held=0
+lock_pid=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+	if [[ ! -f "$LOCK_PATH" ]]; then
+		lock_held=0
+		break
+	fi
+	lock_pid="$(tr -cd '0-9' < "$LOCK_PATH" | head -c 12 || true)"
+	if [[ -z "$lock_pid" ]] || ! kill -0 "$lock_pid" 2>/dev/null; then
+		warn "Removing stale database lock ${LOCK_PATH} (pid ${lock_pid:-unknown} is not running)"
+		rm -f "$LOCK_PATH"
+		lock_held=0
+		break
+	fi
+	lock_held=1
+	sleep 1
+done
+if [[ "$lock_held" == 1 ]]; then
+	warn "Database lock $LOCK_PATH is still held by live process $lock_pid. Migrations will not overwrite a database that process has open."
+	false
+fi
+
+info "Backing up database and attachments to $BACKUP_DIR"
+if [[ -f "$DB_PATH" ]]; then
+	cp -a "$DB_PATH" "$BACKUP_DIR/accounting.db"
+else
+	warn "No database at $DB_PATH yet"
+fi
+if [[ -d "$ATT_PATH" ]]; then
+	cp -a "$ATT_PATH" "$BACKUP_DIR/attachments"
+fi
 
 info "Applying database migrations"
 NODE_ENV=production npx tsx scripts/apply-migrations.ts

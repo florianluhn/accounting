@@ -1,11 +1,58 @@
 import { CONFIG } from '../config.js';
-import { mkdir, readdir, stat, rm, copyFile } from 'fs/promises';
+import { saveDatabase } from '../db/connection.js';
+import { mkdir, readdir, stat, rm, copyFile, readFile, writeFile, unlink, chmod } from 'fs/promises';
 import { join, basename } from 'path';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { existsSync } from 'fs';
+import {
+	assertSafeMountPoint,
+	findMount,
+	isExpectedCifsSource,
+	sanitizeCifsComponent,
+	unmountMountPoint
+} from './nas-mount.js';
 
 const execAsync = promisify(exec);
+
+function run(command: string, args: string[], cwd = process.cwd()): Promise<{ stdout: string; stderr: string }> {
+	return new Promise((resolve, reject) => {
+		execFile(
+			command,
+			args,
+			{ cwd, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 },
+			(error, stdout, stderr) => {
+				if (error) {
+					const detail = stderr ? `${error.message}\n${stderr}` : error.message;
+					reject(new Error(detail));
+					return;
+				}
+				resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+			}
+		);
+	});
+}
+
+async function readMountTable(): Promise<string> {
+	if (existsSync('/proc/mounts')) {
+		return readFile('/proc/mounts', 'utf8');
+	}
+	try {
+		const { stdout } = await run('mount', []);
+		return stdout;
+	} catch {
+		return '';
+	}
+}
+
+/** Folder segments stay under the mount. `..` cannot point the copy at another instance's files. */
+function relativeNasFolder(folder: string): string {
+	const parts = folder.split(/[\\/]+/).filter((part) => part && part !== '.' && part !== '..');
+	if (parts.length === 0) {
+		throw new Error('BACKUP_NAS_FOLDER is empty.');
+	}
+	return parts.join('/');
+}
 
 interface BackupResult {
 	success: boolean;
@@ -78,6 +125,10 @@ async function copyDirectory(src: string, dest: string): Promise<void> {
  * Create local backup of database and attachments
  */
 async function createLocalBackup(): Promise<{ path: string; size: number }> {
+	// Flush committed pages before copying. Serialized with other writers, so the
+	// copy is a complete file rather than a snapshot from the middle of a save.
+	await saveDatabase();
+
 	const timestamp = formatBackupTimestamp(new Date());
 	const backupDir = join(process.cwd(), CONFIG.BACKUP_LOCAL_DIR, timestamp);
 
@@ -156,81 +207,126 @@ async function transferToNAS(localPath: string): Promise<string> {
 			throw error;
 		}
 	} else {
-		// Linux/macOS: Use mount and rsync/cp
-		const mountPoint = '/mnt/nas_backup';
+		const mountPoint = CONFIG.BACKUP_NAS_MOUNT_POINT;
+		assertSafeMountPoint(mountPoint);
+		const host = sanitizeCifsComponent(CONFIG.BACKUP_NAS_HOST);
+		const share = sanitizeCifsComponent(CONFIG.BACKUP_NAS_SHARE);
+		if (!host || !share) {
+			throw new Error('BACKUP_NAS_HOST and BACKUP_NAS_SHARE must contain letters, numbers, dots, or dashes.');
+		}
+		const folder = relativeNasFolder(CONFIG.BACKUP_NAS_FOLDER);
+		const reportedPath = `//${host}/${share}/${folder}/${backupName}`;
+		const credPath = `/tmp/accounting-cifs-${process.pid}-${Date.now()}.credentials`;
+		let transferError: unknown;
+
+		const unmountIfPresent = async () => {
+			const current = findMount(await readMountTable(), mountPoint);
+			if (!current) return;
+			await unmountMountPoint(mountPoint, async (command, args) => {
+				await run(command, args);
+			});
+		};
 
 		try {
-			// Create mount point
-			await execAsync(`sudo mkdir -p ${mountPoint}`);
+			console.log(`NAS mount point for this instance: ${mountPoint}`);
+			await run('sudo', ['mkdir', '-p', mountPoint]);
 
-			// Get current user's UID and GID
-			const { stdout: uidOutput } = await execAsync('id -u');
-			const { stdout: gidOutput } = await execAsync('id -g');
-			const uid = uidOutput.trim();
-			const gid = gidOutput.trim();
-
-			// Mount NAS share with proper permissions and file ownership
-			const credPath = `/tmp/accounting-cifs-${process.pid}.credentials`;
-			const { writeFile, unlink, chmod } = await import('fs/promises');
-			await writeFile(
-				credPath,
-				`username=${CONFIG.BACKUP_NAS_USERNAME}\npassword=${CONFIG.BACKUP_NAS_PASSWORD}\n`,
-				{ mode: 0o600 }
-			);
-			await chmod(credPath, 0o600);
-			const host = CONFIG.BACKUP_NAS_HOST.replace(/[^A-Za-z0-9._-]/g, '');
-			const share = CONFIG.BACKUP_NAS_SHARE.replace(/[^A-Za-z0-9._-]/g, '');
-			const mountCmd = `sudo mount -t cifs "//${host}/${share}" ${mountPoint} -o credentials=${credPath},uid=${uid},gid=${gid},file_mode=0660,dir_mode=0770,forceuid,forcegid`;
-			try {
-				await execAsync(mountCmd);
-			} finally {
-				await unlink(credPath).catch(() => {});
+			const existing = findMount(await readMountTable(), mountPoint);
+			if (existing) {
+				console.log(
+					`Mount point ${mountPoint} is already mounted from ${existing.source}. Unmounting it before a fresh mount.`
+				);
+				try {
+					await unmountIfPresent();
+				} catch (error) {
+					const still = findMount(await readMountTable(), mountPoint);
+					const detail = error instanceof Error ? error.message : String(error);
+					if (still && isExpectedCifsSource(still.source, host, share)) {
+						console.error(
+							`Could not unmount ${mountPoint} (${detail}). Reusing the existing mount of //${host}/${share}.`
+						);
+					} else {
+						throw new Error(
+							`Mount point ${mountPoint} is mounted from ${still?.source ?? 'unknown'} and could not be unmounted (${detail}).`
+						);
+					}
+				}
 			}
 
-			// Verify mount worked
-			const { stdout: mountCheck } = await execAsync(`mount | grep ${mountPoint}`);
-			console.log(`✓ NAS mounted: ${mountCheck.trim()}`);
+			if (!findMount(await readMountTable(), mountPoint)) {
+				const { stdout: uidOutput } = await run('id', ['-u']);
+				const { stdout: gidOutput } = await run('id', ['-g']);
+				const uid = uidOutput.trim();
+				const gid = gidOutput.trim();
+				await writeFile(
+					credPath,
+					`username=${CONFIG.BACKUP_NAS_USERNAME}\npassword=${CONFIG.BACKUP_NAS_PASSWORD}\n`,
+					{ mode: 0o600 }
+				);
+				await chmod(credPath, 0o600);
+				try {
+					await run('sudo', [
+						'mount',
+						'-t',
+						'cifs',
+						`//${host}/${share}`,
+						mountPoint,
+						'-o',
+						`credentials=${credPath},uid=${uid},gid=${gid},file_mode=0660,dir_mode=0770,forceuid,forcegid`
+					]);
+				} finally {
+					await unlink(credPath).catch(() => {});
+				}
+				const mounted = findMount(await readMountTable(), mountPoint);
+				if (!mounted) {
+					throw new Error(`mount reported success but ${mountPoint} is not listed in /proc/mounts`);
+				}
+				console.log(`✓ NAS mounted at ${mountPoint} from ${mounted.source}`);
+			}
 
-			// Create destination folder with full path
-			const destFolder = `${mountPoint}/${CONFIG.BACKUP_NAS_FOLDER}`;
+			const destFolder = join(mountPoint, folder);
 			console.log(`Creating destination folder: ${destFolder}`);
-			await execAsync(`mkdir -p "${destFolder}"`);
+			await mkdir(destFolder, { recursive: true });
 
-			// Test write permissions
-			const testFile = `${destFolder}/.test_write_${Date.now()}`;
-			await execAsync(`touch "${testFile}"`);
-			await execAsync(`rm "${testFile}"`);
-			console.log(`✓ Write permissions verified`);
+			const testFile = join(destFolder, `.test_write_${process.pid}_${Date.now()}`);
+			await writeFile(testFile, '');
+			await unlink(testFile);
+			console.log('✓ Write permissions verified');
 
-			// Copy backup using rsync if available, otherwise cp
-			const destPath = `${destFolder}/${backupName}`;
+			const destPath = join(destFolder, backupName);
 			console.log(`Copying backup to: ${destPath}`);
-
+			// Absolute paths, and cwd stays the app directory, so this process does not
+			// hold the mount point open when umount runs.
+			const copyCwd = process.cwd();
 			try {
-				// Try rsync first (better for large directories)
-				await execAsync(`rsync -a "${localPath}/" "${destPath}/"`);
-				console.log(`✓ Backup copied via rsync`);
-			} catch (rsyncError) {
-				// Fallback to cp if rsync not available
-				await execAsync(`cp -r "${localPath}" "${destPath}"`);
-				console.log(`✓ Backup copied via cp`);
+				await run('rsync', ['-a', `${localPath}/`, `${destPath}/`], copyCwd);
+				console.log('✓ Backup copied via rsync');
+			} catch {
+				await run('cp', ['-r', localPath, destPath], copyCwd);
+				console.log('✓ Backup copied via cp');
 			}
 
-			// Unmount
-			await execAsync(`sudo umount ${mountPoint}`);
-
-			console.log(`✓ Backup transferred to NAS: ${nasPath}`);
-			return nasPath;
+			console.log(`✓ Backup transferred to NAS: ${reportedPath}`);
+			return reportedPath;
 		} catch (error) {
-			// Try to cleanup mount
-			try {
-				await execAsync(`sudo umount ${mountPoint}`);
-			} catch {}
-
-			// Add more detailed error info
+			transferError = error;
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			console.error(`NAS transfer error: ${errorMessage}`);
 			throw new Error(`Failed to transfer backup to NAS: ${errorMessage}`);
+		} finally {
+			const mountedBeforeCleanup = findMount(await readMountTable(), mountPoint);
+			if (mountedBeforeCleanup) {
+				try {
+					await unmountIfPresent();
+					console.log(`✓ Unmounted ${mountPoint}`);
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					console.error(`Failed to unmount ${mountPoint} after retry and lazy unmount: ${detail}`);
+					if (!transferError) {
+						throw new Error(`Backup was copied but ${mountPoint} stayed mounted: ${detail}`);
+					}
+				}
+			}
 		}
 	}
 }
