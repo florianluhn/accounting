@@ -29,7 +29,8 @@ echo ""
 
 # Step 2: Install/Update dependencies
 echo "Step 2: Installing dependencies..."
-npm ci
+# NODE_ENV=production would omit devDependencies and the build would not find vite.
+env -u NODE_ENV npm ci --include=dev
 
 echo "Using the Vite version from package-lock.json"
 echo ""
@@ -43,11 +44,11 @@ echo ""
 echo "Step 4: Running database migrations..."
 if [ ! -f "data/accounting.db" ]; then
     echo "Database not found. Running migrations and seed..."
-    npm run migrate
-    npm run seed
+    NODE_ENV=production npm run migrate
+    NODE_ENV=production npm run seed
 else
     echo "Database exists. Running migrations only..."
-    npm run migrate
+    NODE_ENV=production npm run migrate
 fi
 echo ""
 

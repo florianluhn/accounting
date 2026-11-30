@@ -80,8 +80,8 @@ LOG_DIR=./logs/business
 For each instance:
 
 ```bash
-# Install dependencies
-pnpm install
+# Install dependencies, including Vite. NODE_ENV=production would skip them.
+env -u NODE_ENV pnpm install
 
 # Build the application
 pnpm run build
@@ -200,24 +200,27 @@ rm -rf ~/accounting-personal
 
 ## Updating an Instance
 
-`scripts/update.sh` stops **only this copy's backend** before it runs migrations, waits until `accounting.db.lock` is gone or the pid inside it is dead, then applies migrations and reloads PM2. The migration script refuses to open a database whose lock is held by a live process, so it cannot replace a file the running server still has in memory.
+`scripts/update.sh` reads this copy's `.env` itself. Do not `source .env` before it. Sourcing exports `NODE_ENV=production`, and `npm ci` then skips devDependencies, so the build stops with `sh: 1: vite: not found`. An unquoted value with spaces, such as `APP_NAME=Personal Accounting finance 2`, also breaks `source`. The script only takes `DATABASE_PATH`, `ATTACHMENTS_PATH`, `BACKEND_PORT`, `PM2_BACKEND_NAME`, and `PM2_FRONTEND_NAME`. `npm ci --include=dev` installs Vite even when `NODE_ENV` is already `production`. Migrations still run with `NODE_ENV=production`.
 
-Run it from that copy's directory so it reads that copy's `.env`:
+The script stops **only this copy's backend** before it runs migrations, waits until `accounting.db.lock` is gone or the pid inside it is dead, then applies migrations and reloads PM2. The migration script refuses to open a database whose lock is held by a live process, so it cannot replace a file the running server still has in memory. If a later step fails after that stop, including a rebuild of the previous commit, the script runs `pm2 start` for that backend so the instance is not left down.
 
 ```bash
 cd ~/accounting-personal  # or ~/accounting-business, or ~/KofC/accounting
 ./scripts/update.sh
 ```
 
-Copies that still install with pnpm, and do not have `package-lock.json`, should stop the backend first and migrate only after it has exited:
+Copies that still install with pnpm, and do not have `package-lock.json`, should stop the backend first and migrate only after it has exited. Clear `NODE_ENV` for the install. If the build fails, start the backend you stopped:
 
 ```bash
 cd ~/accounting-personal
 pm2 stop personal-accounting-backend
 # wait until this is empty or the pid is dead:
 # cat data/personal/accounting.db.lock
-pnpm install
-pnpm run build
+env -u NODE_ENV pnpm install
+if ! pnpm run build; then
+	pm2 start personal-accounting-backend
+	exit 1
+fi
 NODE_ENV=production npx tsx scripts/apply-migrations.ts
 pm2 startOrReload ecosystem.config.cjs --update-env
 ```
