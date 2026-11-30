@@ -419,6 +419,8 @@ export interface JournalEntry {
 	checkReference?: string | null;
 	vendorId?: number | null;
 	customerId?: number | null;
+	/** Booking this entry was posted from, when it came from Post entries for booking. */
+	bookingId?: number | null;
 	customerName?: string | null;
 	customerLastName?: string | null;
 	inventoryItemId?: number | null;
@@ -1690,12 +1692,21 @@ export const inventoryAPI = {
 // Bookings API
 // ========================================
 
+export interface BookingAccountPair {
+	debitAccountId: number | null;
+	creditAccountId: number | null;
+}
+
 export interface BookingPlatform {
 	id: number;
 	name: string;
 	sortOrder: number;
 	platformFeeRate: number;
 	withholdsTaxes: boolean;
+	/** Default debit account for this platform's fee posting. */
+	postingDebitAccountId?: number | null;
+	/** Default credit account for this platform's fee posting. */
+	postingCreditAccountId?: number | null;
 	createdAt?: Date;
 }
 
@@ -1704,6 +1715,55 @@ export interface BookingConfig {
 	salesTaxRate: number;
 	touristTaxRate: number;
 	websiteAvailabilityPath: string;
+	accounts: {
+		guestPayment: BookingAccountPair;
+		rentalFee: BookingAccountPair;
+		cleaningFee: BookingAccountPair;
+		salesTax: BookingAccountPair;
+		touristTax: BookingAccountPair;
+	};
+}
+
+export type BookingPostingLineKey =
+	| 'guest_payment'
+	| 'rental_fee'
+	| 'cleaning_fee'
+	| 'sales_tax'
+	| 'tourist_tax'
+	| 'platform_fee';
+
+export interface BookingPostingLine {
+	key: BookingPostingLineKey;
+	label: string;
+	amount: number;
+	description: string;
+	debitAccountId: number | null;
+	creditAccountId: number | null;
+}
+
+export interface BookingPostingDraft {
+	bookingId: number;
+	customerName: string;
+	platformName: string;
+	checkInDate: string;
+	checkOutDate: string;
+	/** Check-in date when it is a real calendar day, otherwise null. */
+	defaultEntryDate: string | null;
+	totalPaid: number;
+	componentTotal: number;
+	amountsMatch: boolean;
+	alreadyPosted: boolean;
+	postedEntries: Array<{
+		id: number;
+		entryDate: string;
+		amount: number;
+		description: string;
+		debitAccountId: number;
+		creditAccountId: number;
+		category: string | null;
+	}>;
+	lines: BookingPostingLine[];
+	omitted: Array<{ key: string; label: string; amount: number; reason: string }>;
 }
 
 export interface Booking {
@@ -1726,6 +1786,8 @@ export interface Booking {
 	comment?: string | null;
 	/** When the booking was recorded (yyyy-mm-dd) */
 	addedDate: string;
+	/** Journal entries already posted from this booking. Present on the list. */
+	postedEntryCount?: number;
 	createdAt?: Date;
 	updatedAt?: Date;
 }
@@ -1781,11 +1843,47 @@ export const bookingsAPI = {
 	async listPlatforms(): Promise<BookingPlatform[]> {
 		return apiFetch('/api/bookings/platforms');
 	},
-	async createPlatform(data: { name: string; sortOrder?: number; platformFeeRate?: number; withholdsTaxes?: boolean }): Promise<BookingPlatform> {
+	async createPlatform(data: {
+		name: string;
+		sortOrder?: number;
+		platformFeeRate?: number;
+		withholdsTaxes?: boolean;
+		postingDebitAccountId?: number | null;
+		postingCreditAccountId?: number | null;
+	}): Promise<BookingPlatform> {
 		return apiFetch('/api/bookings/platforms', { method: 'POST', body: JSON.stringify(data) });
 	},
-	async updatePlatform(id: number, data: { name: string; sortOrder?: number; platformFeeRate?: number; withholdsTaxes?: boolean }): Promise<BookingPlatform> {
+	async updatePlatform(
+		id: number,
+		data: {
+			name: string;
+			sortOrder?: number;
+			platformFeeRate?: number;
+			withholdsTaxes?: boolean;
+			postingDebitAccountId?: number | null;
+			postingCreditAccountId?: number | null;
+		}
+	): Promise<BookingPlatform> {
 		return apiFetch(`/api/bookings/platforms/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+	},
+
+	async getPostingDraft(id: number): Promise<BookingPostingDraft> {
+		return apiFetch(`/api/bookings/${id}/posting-draft`);
+	},
+	async postEntries(
+		id: number,
+		data: {
+			entryDate: string;
+			lines: Array<{
+				key: BookingPostingLineKey;
+				amount: number;
+				description: string;
+				debitAccountId: number;
+				creditAccountId: number;
+			}>;
+		}
+	): Promise<{ count: number; entries: JournalEntry[] }> {
+		return apiFetch(`/api/bookings/${id}/post-entries`, { method: 'POST', body: JSON.stringify(data) });
 	},
 	async deletePlatform(id: number): Promise<void> {
 		return apiFetch(`/api/bookings/platforms/${id}`, { method: 'DELETE' });

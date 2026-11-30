@@ -271,6 +271,7 @@ export default async function journalEntriesRoutes(fastify: FastifyInstance) {
 			checkReference: journalEntries.checkReference,
 			vendorId: journalEntries.vendorId,
 			customerId: journalEntries.customerId,
+			bookingId: journalEntries.bookingId,
 			customerName: customers.firstName,
 			customerLastName: customers.lastName,
 			inventoryItemId: journalEntries.inventoryItemId,

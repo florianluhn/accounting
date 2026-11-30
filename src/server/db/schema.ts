@@ -119,6 +119,8 @@ export const journalEntries = sqliteTable(
 		checkReference: text('check_reference'),
 		vendorId: integer('vendor_id').references(() => vendors.id, { onDelete: 'set null' }),
 		customerId: integer('customer_id').references(() => customers.id, { onDelete: 'set null' }),
+		/** Set when the entry was created by "Post entries for booking". */
+		bookingId: integer('booking_id').references(() => bookings.id, { onDelete: 'restrict' }),
 		inventoryItemId: integer('inventory_item_id'), // optional link to a finished good item
 		inventoryLinkType: text('inventory_link_type'), // 'sale' | 'own_use'
 		fixedAssetId: integer('fixed_asset_id'), // optional link to a fixed asset
@@ -142,6 +144,7 @@ export const journalEntries = sqliteTable(
 		checkReferenceIdx: index('idx_journal_entries_check_reference').on(table.checkReference),
 		vendorIdx: index('idx_journal_entries_vendor').on(table.vendorId),
 		customerIdx: index('idx_journal_entries_customer').on(table.customerId),
+		bookingIdx: index('idx_journal_entries_booking').on(table.bookingId),
 		inventoryItemIdx: index('idx_journal_entries_inventory_item').on(table.inventoryItemId),
 		fixedAssetIdx: index('idx_journal_entries_fixed_asset').on(table.fixedAssetId),
 		investmentIdx: index('idx_journal_entries_investment').on(table.investmentId)
@@ -604,6 +607,14 @@ export const bookingPlatforms = sqliteTable(
 		sortOrder: integer('sort_order').notNull().default(0),
 		platformFeeRate: real('platform_fee_rate').notNull().default(0),
 		withholdsTaxes: integer('withholds_taxes', { mode: 'boolean' }).notNull().default(false),
+		/** Default debit account for this platform's fee posting. Null until chosen. */
+		postingDebitAccountId: integer('posting_debit_account_id').references(() => subledgerAccounts.id, {
+			onDelete: 'set null'
+		}),
+		/** Default credit account for this platform's fee posting. Null until chosen. */
+		postingCreditAccountId: integer('posting_credit_account_id').references(() => subledgerAccounts.id, {
+			onDelete: 'set null'
+		}),
 		createdAt: integer('created_at', { mode: 'timestamp' })
 			.notNull()
 			.default(sql`(unixepoch())`)

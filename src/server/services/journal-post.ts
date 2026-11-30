@@ -5,7 +5,8 @@ import {
 	subledgerAccounts,
 	currencies,
 	inventoryItems,
-	investments
+	investments,
+	bookings
 } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { logAudit } from './audit.js';
@@ -72,9 +73,23 @@ export const journalLineSchema = z
 	);
 
 /** Insert one journal entry with the same checks and audit row as POST /api/journal-entries. */
-export async function postJournalEntry(input: unknown) {
+export async function postJournalEntry(
+	input: unknown,
+	extras?: { bookingId?: number | null; auditDescription?: string }
+) {
 	const validatedData = journalLineSchema.parse(input);
 	await assertDateNotInClosedYear(validatedData.entryDate);
+	const bookingId = extras?.bookingId ?? null;
+	if (bookingId != null) {
+		const booking = await db
+			.select({ id: bookings.id })
+			.from(bookings)
+			.where(eq(bookings.id, bookingId))
+			.limit(1);
+		if (booking.length === 0) {
+			throw new JournalPostError(`Booking ${bookingId} not found`, 404);
+		}
+	}
 
 	const debitAccount = await db
 		.select()
@@ -146,7 +161,8 @@ export async function postJournalEntry(input: unknown) {
 			isDepreciation: validatedData.isDepreciation ?? false,
 			investmentId,
 			investmentQuantity,
-			vendorId: validatedData.vendorId ?? null
+			vendorId: validatedData.vendorId ?? null,
+			bookingId
 		})
 		.returning();
 
@@ -161,7 +177,8 @@ export async function postJournalEntry(input: unknown) {
 		operation: 'CREATE',
 		resourceType: 'journal_entry',
 		resourceId: newEntry[0].id,
-		newData: newEntry[0]
+		newData: newEntry[0],
+		description: extras?.auditDescription
 	});
 
 	return newEntry[0];

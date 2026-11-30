@@ -3,10 +3,22 @@ import { z } from 'zod';
 import { promises as fs } from 'fs';
 import path from 'path';
 import os from 'os';
-import db, { saveDatabase } from '../db/connection.js';
-import { bookings, bookingPlatforms, customers, appSettings } from '../db/schema.js';
-import { eq, desc, asc, and, lt, gt, ne } from 'drizzle-orm';
+import db, { saveDatabase, withTransaction } from '../db/connection.js';
+import { bookings, bookingPlatforms, customers, appSettings, journalEntries } from '../db/schema.js';
+import { eq, desc, asc, and, lt, gt, ne, isNotNull } from 'drizzle-orm';
 import { logAudit, generateBatchId } from '../services/audit.js';
+import {
+	ACCOUNT_SETTING_KEYS,
+	accountsFromSettings,
+	bookingAccountsSchema,
+	buildBookingPostingDraft,
+	BookingPostError,
+	postBookingEntries,
+	validateOptionalAccountId,
+	type BookingAccountDefaults
+} from '../services/booking-post.js';
+import { JournalPostError } from '../services/journal-post.js';
+import { YearCloseError } from '../services/year-close.js';
 import { parse } from 'csv-parse/sync';
 import { stringify } from 'csv-stringify/sync';
 
@@ -77,19 +89,103 @@ const createPlatformSchema = z.object({
 	name: z.string().min(1).max(100),
 	sortOrder: z.number().int().optional(),
 	platformFeeRate: z.number().min(0).max(100).optional(),
-	withholdsTaxes: z.boolean().optional()
+	withholdsTaxes: z.boolean().optional(),
+	postingDebitAccountId: z.number().int().positive().nullable().optional(),
+	postingCreditAccountId: z.number().int().positive().nullable().optional()
 });
 
-async function getBookingConfig() {
+async function settingsMap(): Promise<Record<string, string>> {
 	const rows = await db.select().from(appSettings);
 	const map: Record<string, string> = {};
 	for (const row of rows) map[row.key] = row.value;
+	return map;
+}
+
+async function getBookingConfig() {
+	const map = await settingsMap();
 	return {
 		cleaningFee: parseFloat(map.booking_cleaning_fee || '0') || 0,
 		salesTaxRate: parseFloat(map.booking_sales_tax_rate || '0') || 0,
 		touristTaxRate: parseFloat(map.booking_tourist_tax_rate || '0') || 0,
-		websiteAvailabilityPath: map.website_availability_path || DEFAULT_AVAILABILITY_PATH
+		websiteAvailabilityPath: map.website_availability_path || DEFAULT_AVAILABILITY_PATH,
+		accounts: accountsFromSettings(map)
 	};
+}
+
+async function writeAccountSetting(key: string, id: number | null) {
+	if (id == null) {
+		await db.delete(appSettings).where(eq(appSettings.key, key));
+		return;
+	}
+	await db
+		.insert(appSettings)
+		.values({ key, value: String(id) })
+		.onConflictDoUpdate({ target: appSettings.key, set: { value: String(id) } });
+}
+
+async function saveBookingAccounts(accounts: Partial<BookingAccountDefaults>) {
+	for (const [name, pair] of Object.entries(accounts) as Array<
+		[keyof BookingAccountDefaults, BookingAccountDefaults[keyof BookingAccountDefaults] | undefined]
+	>) {
+		if (!pair || !(name in ACCOUNT_SETTING_KEYS)) continue;
+		const debitError = await validateOptionalAccountId(pair.debitAccountId);
+		if (debitError) throw new BookingPostError(debitError, 400);
+		const creditError = await validateOptionalAccountId(pair.creditAccountId);
+		if (creditError) throw new BookingPostError(creditError, 400);
+		const keys = ACCOUNT_SETTING_KEYS[name];
+		await writeAccountSetting(keys.debit, pair.debitAccountId);
+		await writeAccountSetting(keys.credit, pair.creditAccountId);
+	}
+}
+
+function postErrorReply(
+	error: unknown,
+	reply: { status: (code: number) => { send: (body: unknown) => unknown } }
+): boolean {
+	if (error instanceof YearCloseError) {
+		reply.status(error.statusCode).send({
+			error: 'Forbidden',
+			message: error.message
+		});
+		return true;
+	}
+	if (error instanceof BookingPostError || error instanceof JournalPostError) {
+		const status = error.statusCode;
+		const name =
+			status === 404 ? 'Not Found' : status === 409 ? 'Conflict' : status === 403 ? 'Forbidden' : 'Bad Request';
+		reply.status(status).send({ error: name, message: error.message });
+		return true;
+	}
+	return false;
+}
+
+async function rejectPlatformAccounts(
+	debit: number | null | undefined,
+	credit: number | null | undefined,
+	reply: { status: (code: number) => { send: (body: unknown) => unknown } }
+): Promise<boolean> {
+	if (debit != null && credit != null && debit === credit) {
+		reply.status(400).send({
+			error: 'Bad Request',
+			message: 'Debit and credit accounts must be different'
+		});
+		return true;
+	}
+	for (const id of [debit, credit]) {
+		if (id == null) continue;
+		const message = await validateOptionalAccountId(id);
+		if (message) {
+			reply.status(400).send({ error: 'Bad Request', message });
+			return true;
+		}
+	}
+	return false;
+}
+
+function bookingIdParam(raw: string): number | null {
+	if (!/^\d+$/.test(raw)) return null;
+	const id = parseInt(raw, 10);
+	return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 export default async function bookingsRoutes(fastify: FastifyInstance) {
@@ -100,10 +196,52 @@ export default async function bookingsRoutes(fastify: FastifyInstance) {
 		return getBookingConfig();
 	});
 
-	fastify.put<{ Body: Partial<{ cleaningFee: number; salesTaxRate: number; touristTaxRate: number; websiteAvailabilityPath: string }> }>(
-		'/config',
-		async (request, reply) => {
-			const body = request.body || {};
+	fastify.put<{
+		Body: Partial<{
+			cleaningFee: number;
+			salesTaxRate: number;
+			touristTaxRate: number;
+			websiteAvailabilityPath: string;
+			accounts: Partial<BookingAccountDefaults>;
+		}>;
+	}>('/config', async (request, reply) => {
+		const body = request.body || {};
+		let accounts: Partial<BookingAccountDefaults> | undefined;
+		if (body.accounts) {
+			const parsed = bookingAccountsSchema.safeParse(body.accounts);
+			if (!parsed.success) {
+				return reply.status(400).send({
+					error: 'Validation Error',
+					message: parsed.error.issues[0]?.message || 'Invalid account defaults'
+				});
+			}
+			accounts = parsed.data;
+			try {
+				for (const pair of Object.values(accounts)) {
+					if (!pair) continue;
+					const debitError = await validateOptionalAccountId(pair.debitAccountId);
+					if (debitError) throw new BookingPostError(debitError, 400);
+					const creditError = await validateOptionalAccountId(pair.creditAccountId);
+					if (creditError) throw new BookingPostError(creditError, 400);
+				}
+			} catch (error) {
+				if (postErrorReply(error, reply)) return;
+				throw error;
+			}
+		}
+		let availabilityPath: string | undefined;
+		if (typeof body.websiteAvailabilityPath === 'string') {
+			availabilityPath = body.websiteAvailabilityPath.trim();
+			try {
+				resolveAvailabilityPath(availabilityPath);
+			} catch (error) {
+				return reply.status(400).send({
+					error: 'Bad Request',
+					message: error instanceof Error ? error.message : 'Invalid availability path'
+				});
+			}
+		}
+		await withTransaction(async () => {
 			const numPairs: Record<string, number | undefined> = {
 				booking_cleaning_fee: body.cleaningFee,
 				booking_sales_tax_rate: body.salesTaxRate,
@@ -111,29 +249,29 @@ export default async function bookingsRoutes(fastify: FastifyInstance) {
 			};
 			for (const [key, value] of Object.entries(numPairs)) {
 				if (typeof value === 'number' && !isNaN(value)) {
-					await db.insert(appSettings)
+					await db
+						.insert(appSettings)
 						.values({ key, value: String(value) })
 						.onConflictDoUpdate({ target: appSettings.key, set: { value: String(value) } });
 				}
 			}
-			if (typeof body.websiteAvailabilityPath === 'string') {
-				const v = body.websiteAvailabilityPath.trim();
-				try {
-					resolveAvailabilityPath(v);
-				} catch (error) {
-					return reply.status(400).send({
-						error: 'Bad Request',
-						message: error instanceof Error ? error.message : 'Invalid availability path'
-					});
-				}
-				await db.insert(appSettings)
-					.values({ key: 'website_availability_path', value: v })
-					.onConflictDoUpdate({ target: appSettings.key, set: { value: v } });
+			if (availabilityPath !== undefined) {
+				await db
+					.insert(appSettings)
+					.values({ key: 'website_availability_path', value: availabilityPath })
+					.onConflictDoUpdate({ target: appSettings.key, set: { value: availabilityPath } });
 			}
-			await saveDatabase();
-			return getBookingConfig();
-		}
-	);
+			if (accounts) await saveBookingAccounts(accounts);
+			await logAudit({
+				operation: 'UPDATE',
+				resourceType: 'app_settings',
+				resourceId: 'booking_config',
+				newData: body,
+				description: 'Booking posting defaults updated'
+			});
+		});
+		return getBookingConfig();
+	});
 
 	// ==========================
 	// Sync availability to website
@@ -192,7 +330,15 @@ export default async function bookingsRoutes(fastify: FastifyInstance) {
 
 	fastify.post<{ Body: z.infer<typeof createPlatformSchema> }>('/platforms', async (request, reply) => {
 		const data = createPlatformSchema.parse(request.body);
+		if (await rejectPlatformAccounts(data.postingDebitAccountId, data.postingCreditAccountId, reply)) return;
 		const inserted = await db.insert(bookingPlatforms).values(data).returning();
+		await logAudit({
+			operation: 'CREATE',
+			resourceType: 'booking_platform',
+			resourceId: inserted[0].id,
+			newData: inserted[0],
+			description: `Booking platform "${inserted[0].name}" created`
+		});
 		await saveDatabase();
 		return reply.status(201).send(inserted[0]);
 	});
@@ -201,8 +347,18 @@ export default async function bookingsRoutes(fastify: FastifyInstance) {
 		const id = parseInt(request.params.id);
 		if (isNaN(id)) return reply.status(400).send({ error: 'Bad Request', message: 'Invalid platform ID' });
 		const data = createPlatformSchema.parse(request.body);
+		if (await rejectPlatformAccounts(data.postingDebitAccountId, data.postingCreditAccountId, reply)) return;
+		const existing = await db.select().from(bookingPlatforms).where(eq(bookingPlatforms.id, id)).limit(1);
+		if (existing.length === 0) return reply.status(404).send({ error: 'Not Found', message: 'Platform not found' });
 		const updated = await db.update(bookingPlatforms).set(data).where(eq(bookingPlatforms.id, id)).returning();
-		if (updated.length === 0) return reply.status(404).send({ error: 'Not Found', message: 'Platform not found' });
+		await logAudit({
+			operation: 'UPDATE',
+			resourceType: 'booking_platform',
+			resourceId: id,
+			oldData: existing[0],
+			newData: updated[0],
+			description: `Booking platform "${updated[0].name}" updated`
+		});
 		await saveDatabase();
 		return updated[0];
 	});
@@ -254,7 +410,19 @@ export default async function bookingsRoutes(fastify: FastifyInstance) {
 			.leftJoin(customers, eq(bookings.customerId, customers.id))
 			.leftJoin(bookingPlatforms, eq(bookings.platformId, bookingPlatforms.id))
 			.orderBy(desc(bookings.checkInDate));
-		return result;
+		const links = await db
+			.select({ bookingId: journalEntries.bookingId })
+			.from(journalEntries)
+			.where(isNotNull(journalEntries.bookingId));
+		const postedCounts = new Map<number, number>();
+		for (const link of links) {
+			if (link.bookingId == null) continue;
+			postedCounts.set(link.bookingId, (postedCounts.get(link.bookingId) ?? 0) + 1);
+		}
+		return result.map((row) => ({
+			...row,
+			postedEntryCount: postedCounts.get(row.id) ?? 0
+		}));
 	});
 
 	fastify.get<{ Params: { id: string } }>('/:id', async (request, reply) => {
@@ -359,6 +527,17 @@ export default async function bookingsRoutes(fastify: FastifyInstance) {
 		if (isNaN(id)) return reply.status(400).send({ error: 'Bad Request', message: 'Invalid booking ID' });
 		const existing = await db.select().from(bookings).where(eq(bookings.id, id)).limit(1);
 		if (existing.length === 0) return reply.status(404).send({ error: 'Not Found', message: 'Booking not found' });
+		const posted = await db
+			.select({ id: journalEntries.id })
+			.from(journalEntries)
+			.where(eq(journalEntries.bookingId, id))
+			.limit(1);
+		if (posted.length > 0) {
+			return reply.status(409).send({
+				error: 'Conflict',
+				message: 'This booking has journal entries. Delete those entries before deleting the booking.'
+			});
+		}
 		await db.delete(bookings).where(eq(bookings.id, id));
 		await logAudit({
 			operation: 'DELETE',
@@ -368,6 +547,35 @@ export default async function bookingsRoutes(fastify: FastifyInstance) {
 		});
 		await saveDatabase();
 		return reply.status(204).send();
+	});
+
+	// Suggested lines for the posting popup. Does not write anything.
+	fastify.get<{ Params: { id: string } }>('/:id/posting-draft', async (request, reply) => {
+		const id = bookingIdParam(request.params.id);
+		if (id == null) return reply.status(400).send({ error: 'Bad Request', message: 'Invalid booking ID' });
+		const draft = await buildBookingPostingDraft(id);
+		if (!draft) return reply.status(404).send({ error: 'Not Found', message: 'Booking not found' });
+		return draft;
+	});
+
+	// Post every selected booking line as a normal journal entry, in one transaction.
+	fastify.post<{ Params: { id: string } }>('/:id/post-entries', async (request, reply) => {
+		const id = bookingIdParam(request.params.id);
+		if (id == null) return reply.status(400).send({ error: 'Bad Request', message: 'Invalid booking ID' });
+		try {
+			const entries = await postBookingEntries(id, request.body);
+			return reply.status(201).send({ count: entries.length, entries });
+		} catch (error) {
+			if (postErrorReply(error, reply)) return;
+			const issues = (error as { issues?: Array<{ message?: string }> }).issues;
+			if (Array.isArray(issues) && issues.length > 0) {
+				return reply.status(400).send({
+					error: 'Validation Error',
+					message: issues[0]?.message || 'Invalid posting'
+				});
+			}
+			throw error;
+		}
 	});
 
 	// GET /api/bookings/export/csv - Export bookings as CSV
