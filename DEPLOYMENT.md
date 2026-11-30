@@ -22,10 +22,10 @@ Raspberry Pi
 ## Quick Start (First Time)
 
 ```bash
-# 1. Install dependencies
+# 1. Install dependencies. NODE_ENV=production would skip Vite and the other devDependencies.
 cd ~/accounting
-npm install --legacy-peer-deps
-npm uninstall vite && npm install --legacy-peer-deps vite@5.4.11
+env -u NODE_ENV npm install --legacy-peer-deps
+env -u NODE_ENV npm uninstall vite && env -u NODE_ENV npm install --legacy-peer-deps vite@5.4.11
 
 # 2. Build
 npm run build
@@ -51,18 +51,20 @@ pm2 status
 **Automated (Recommended)**
 ```bash
 cd ~/accounting
-chmod +x deploy.sh  # First time only
-./deploy.sh         # Handles git pull, npm install, build, migrations, and PM2 restart
+chmod +x scripts/update.sh  # First time only
+./scripts/update.sh         # Do not source .env first. Installs devDependencies, builds, migrates, reloads this instance.
 ```
+
+`deploy.sh` is the older installer. It also runs `npm ci --include=dev`, so `NODE_ENV=production` in the environment does not skip Vite.
 
 **Manual**
 ```bash
 cd ~/accounting
 git pull
-npm install --legacy-peer-deps
+env -u NODE_ENV npm ci --include=dev
 npm run build
-npm run migrate     # Run any new migrations
-pm2 restart all
+NODE_ENV=production npm run migrate
+pm2 startOrReload ecosystem.config.cjs --update-env
 ```
 
 ---
@@ -96,8 +98,8 @@ pm2 reset all                 # Reset restart counters
 ⚠️ **Must use Vite 5.4.11** (Vite 6.x breaks SvelteKit builds)
 
 ```bash
-npm uninstall vite
-npm install --legacy-peer-deps vite@5.4.11
+env -u NODE_ENV npm uninstall vite
+env -u NODE_ENV npm install --legacy-peer-deps vite@5.4.11
 ```
 
 ---
@@ -131,9 +133,9 @@ npm install --legacy-peer-deps vite@5.4.11
 # Check Vite version (should be 5.4.11)
 npm list vite
 
-# Reinstall with correct version
-npm uninstall vite
-npm install --legacy-peer-deps vite@5.4.11
+# Reinstall with correct version. Unset NODE_ENV so devDependencies are included.
+env -u NODE_ENV npm uninstall vite
+env -u NODE_ENV npm install --legacy-peer-deps vite@5.4.11
 npm run build
 ```
 

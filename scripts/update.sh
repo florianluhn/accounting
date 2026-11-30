@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Update the accounting app on the Raspberry Pi.
-# Safe to run again. Stops this instance's backend before migrations so a running
-# server cannot overwrite the database. On failure, restores the commit from
-# before this pull, rebuilds that commit, and restarts only the accounting PM2
-# processes if the rebuild works.
+# Safe to run again. Run it as ./scripts/update.sh from the instance directory.
+# Do not source .env first: this script reads only the keys it needs, so a value
+# with spaces (APP_NAME=Personal Accounting finance 2) is never executed.
+# Stops this instance's backend before migrations so a running server cannot
+# overwrite the database. On failure, restores the commit from before this pull.
+# If that backend was already stopped, it is started again even when the rebuild
+# fails, so the instance is not left down.
 set -u
 
 RED='\033[0;31m'
@@ -18,14 +21,16 @@ die() { printf "${RED}%s${NC}\n" "$*" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 
-# Read instance settings from .env without executing it. Values already exported
-# in the environment win, so a caller can still override a single install.
+# Read one key from .env. The rest of the file is never sourced, so unquoted
+# spaces in other settings cannot break this script. An already exported value
+# wins, which lets a caller override one install without sourcing the file.
 env_file_value() {
 	local key="$1"
 	local file="$ROOT/.env"
 	[[ -f "$file" ]] || return 0
 	local line
-	line="$(grep -E "^[[:space:]]*${key}=" "$file" | tail -n 1 || true)"
+	line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$file" | tail -n 1 || true)"
+	line="${line%$'\r'}"
 	[[ -z "$line" ]] && return 0
 	local value="${line#*=}"
 	value="${value#"${value%%[![:space:]]*}"}"
@@ -56,6 +61,8 @@ fi
 
 BACKEND_NAME="${PM2_BACKEND_NAME:-accounting-backend}"
 FRONTEND_NAME="${PM2_FRONTEND_NAME:-accounting-frontend}"
+# Set after `pm2 stop` of this instance. Rollback uses it to bring that process back.
+backend_stopped=0
 
 if ! git diff --quiet || ! git diff --cached --quiet; then
 	die "Tracked files have local changes. Commit or stash them before updating. Untracked files such as .env and data/ are left alone."
@@ -97,6 +104,26 @@ restart_accounting() {
 	pm2 startOrReload ecosystem.config.cjs --update-env
 }
 
+# Vite is a devDependency. NODE_ENV=production (set in .env, and exported into
+# this process if the caller sourced that file) makes npm ci omit devDependencies,
+# and the build then exits with "vite: not found". Install devDependencies anyway.
+# Migrations below still run with NODE_ENV=production.
+install_dependencies() {
+	env -u NODE_ENV npm ci --include=dev
+}
+
+start_previous_backend() {
+	if [[ "$backend_stopped" != 1 ]]; then
+		return 0
+	fi
+	if ! command -v pm2 >/dev/null 2>&1; then
+		warn "pm2 is not installed; $BACKEND_NAME stays stopped"
+		return 0
+	fi
+	warn "Starting $BACKEND_NAME again so this instance is not left down."
+	pm2 start "$BACKEND_NAME" || warn "Could not start $BACKEND_NAME"
+}
+
 rollback() {
 	trap - ERR
 	set +e
@@ -113,13 +140,14 @@ rollback() {
 		cp -a "$BACKUP_DIR/attachments" "${ATTACHMENTS_PATH:-$ROOT/data/attachments}"
 	fi
 	if [[ -f package-lock.json ]]; then
-		npm ci || warn "npm ci during rollback failed"
+		install_dependencies || warn "npm ci during rollback failed"
 	fi
 	if npm run build; then
 		warn "Previous commit rebuilt. Restarting only $BACKEND_NAME and $FRONTEND_NAME."
-		restart_accounting || true
+		restart_accounting || start_previous_backend
 	else
-		warn "Rebuild of $PRE_UPDATE_COMMIT failed. PM2 was not restarted, so other apps and the previous accounting processes were left running."
+		warn "Rebuild of $PRE_UPDATE_COMMIT failed."
+		start_previous_backend
 	fi
 	summarize_failure
 	exit 1
@@ -142,11 +170,11 @@ else
 	info "Moved $PRE_UPDATE_COMMIT -> $NEW_COMMIT"
 fi
 
-info "Installing dependencies"
+info "Installing dependencies (including devDependencies such as vite)"
 if [[ ! -f package-lock.json ]]; then
 	die "package-lock.json is missing. npm ci needs it."
 fi
-npm ci
+install_dependencies
 
 info "Building (Vite builds the browser bundle and the server bundle; both must succeed)"
 npm run build
@@ -159,7 +187,11 @@ DB_PATH="${DATABASE_PATH:-$ROOT/data/accounting.db}"
 ATT_PATH="${ATTACHMENTS_PATH:-$ROOT/data/attachments}"
 LOCK_PATH="${DB_PATH}.lock"
 if command -v pm2 >/dev/null 2>&1; then
-	pm2 stop "$BACKEND_NAME" || warn "$BACKEND_NAME was not running"
+	if pm2 stop "$BACKEND_NAME"; then
+		backend_stopped=1
+	else
+		warn "$BACKEND_NAME was not running"
+	fi
 	online_pid="$(pm2 pid "$BACKEND_NAME" 2>/dev/null | tr -cd '0-9' || true)"
 	if [[ -n "$online_pid" && "$online_pid" != "0" ]] && kill -0 "$online_pid" 2>/dev/null; then
 		warn "$BACKEND_NAME is still running as pid $online_pid. Refusing to migrate while it can write the database."

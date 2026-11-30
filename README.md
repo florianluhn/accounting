@@ -16,7 +16,9 @@ chmod +x scripts/update.sh
 ./scripts/update.sh
 ```
 
-The script refuses a dirty working tree, copies the database and attachments into `backups/pre-update-<timestamp>/`, fast-forwards `main`, runs `npm ci` and the production build, applies startup migrations, and restarts only `accounting-backend` and `accounting-frontend`. It writes the full transcript to `logs/update-<timestamp>.log` and prints that path. If a step fails it resets to the commit from before the pull, rebuilds that commit, and restarts those two processes only when that rebuild succeeds. Vite prints two "Build failed" lines for one `npm run build` because the browser bundle and the server bundle are separate.
+Run `./scripts/update.sh` by itself. Do not `source .env` first. The script reads `DATABASE_PATH`, `ATTACHMENTS_PATH`, `BACKEND_PORT`, `PM2_BACKEND_NAME`, and `PM2_FRONTEND_NAME` from `.env` and ignores every other line, so an unquoted value with spaces such as `APP_NAME=Personal Accounting finance 2` is not executed. `npm ci --include=dev` still installs devDependencies when `NODE_ENV=production`. Migrations run with `NODE_ENV=production`.
+
+The script refuses a dirty working tree, fast-forwards `main`, installs dependencies, builds, stops this instance's backend, copies the database and attachments into `backups/pre-update-<timestamp>/`, applies startup migrations, and reloads only that instance's PM2 processes. It writes the full transcript to `logs/update-<timestamp>.log` and prints that path. If a step fails it resets to the commit from before the pull and rebuilds that commit. When the backend was already stopped, `pm2 start` brings that process back even if the rebuild fails. Vite prints two "Build failed" lines for one `npm run build` because the browser bundle and the server bundle are separate.
 
 You can also seed or reset an administrator from the machine:
 
