@@ -1272,6 +1272,7 @@ export interface BackupStatus {
 		nasHost: string;
 		nasShare: string;
 		nasFolder: string;
+		nasMountPoint: string;
 		retentionDays: number;
 		localDir: string;
 	};

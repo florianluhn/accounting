@@ -1,9 +1,13 @@
+import { config as loadEnv } from 'dotenv';
 import { migrate } from 'drizzle-orm/sql-js/migrator';
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 import { drizzle } from 'drizzle-orm/sql-js';
-import { mkdir, readFile, writeFile } from 'fs/promises';
+import { mkdir, readFile } from 'fs/promises';
 import { dirname, resolve } from 'path';
 import { existsSync } from 'fs';
+import { acquireDatabaseLock, atomicWriteDatabase, releaseDatabaseLock } from '../src/server/db/db-file.js';
+
+loadEnv();
 
 const DATABASE_PATH = resolve(process.env.DATABASE_PATH || './data/accounting.db');
 
@@ -12,6 +16,8 @@ async function runMigration() {
 
 	// Ensure data directory exists
 	await mkdir(dirname(DATABASE_PATH), { recursive: true });
+	process.on('exit', () => releaseDatabaseLock(DATABASE_PATH));
+	acquireDatabaseLock(DATABASE_PATH);
 
 	// Initialize SQL.js
 	const SQL = await initSqlJs();
@@ -37,9 +43,7 @@ async function runMigration() {
 		migrate(db, { migrationsFolder: './src/server/db/migrations' });
 		console.log('✓ Migrations completed successfully');
 
-		// Save database to disk
-		const data = sqlite.export();
-		await writeFile(DATABASE_PATH, data);
+		await atomicWriteDatabase(DATABASE_PATH, sqlite.export());
 		console.log('✓ Database saved to', DATABASE_PATH);
 	} catch (error) {
 		console.error('❌ Migration failed:', error);

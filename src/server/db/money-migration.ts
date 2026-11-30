@@ -1,5 +1,5 @@
-import { copyFileSync, existsSync, readFileSync } from 'fs';
-import { chmodSync, openSync, closeSync, fsyncSync, renameSync, writeFileSync, unlinkSync } from 'fs';
+import { chmodSync, copyFileSync, existsSync, readFileSync, unlinkSync } from 'fs';
+import { atomicWriteDatabaseSync } from './db-file.js';
 import { dollarsToCents } from '../money.js';
 
 const MONEY_COLUMNS: Record<string, string[]> = {
@@ -87,23 +87,12 @@ function captureColumnSum(sqlite: SqlJs, table: string, column: string): { cents
 }
 
 function persist(sqlite: SqlJs, databasePath: string): void {
-	const data = sqlite.export();
-	const tmp = `${databasePath}.money-tmp`;
-	writeFileSync(tmp, data);
-	const fd = openSync(tmp, 'r+');
-	try {
-		fsyncSync(fd);
-	} finally {
-		closeSync(fd);
-	}
-	renameSync(tmp, databasePath);
-	chmodSync(databasePath, 0o600);
+	atomicWriteDatabaseSync(databasePath, sqlite.export());
 }
 
 function restoreFile(backup: string | null, databasePath: string): void {
 	if (!backup || !existsSync(backup)) return;
-	copyFileSync(backup, databasePath);
-	chmodSync(databasePath, 0o600);
+	atomicWriteDatabaseSync(databasePath, readFileSync(backup));
 }
 
 /**
@@ -185,12 +174,9 @@ export function migrateMoneyUnits(sqlite: SqlJs, databasePath: string): void {
 		console.log('✓ Money columns stored as integer cents (totals unchanged)');
 	} catch (error) {
 		restoreFile(backup, databasePath);
-		if (existsSync(databasePath)) {
-			// Reload is the caller's job; the file on disk matches the backup.
-			void readFileSync;
-		}
 		try {
-			if (existsSync(databasePath + '.money-tmp')) unlinkSync(databasePath + '.money-tmp');
+			const legacy = `${databasePath}.money-tmp`;
+			if (existsSync(legacy)) unlinkSync(legacy);
 		} catch {
 			/* ignore */
 		}

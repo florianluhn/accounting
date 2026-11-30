@@ -1,16 +1,46 @@
+import { config as loadEnv } from 'dotenv';
 import initSqlJs from 'sql.js';
 import { migrate as runDrizzleMigrations } from 'drizzle-orm/sql-js/migrator';
 import { migrateMoneyUnits } from './money-migration.js';
 import { drizzle } from 'drizzle-orm/sql-js';
 import * as schema from './schema.js';
-import { chmod, mkdir, open, readFile, rename, writeFile, copyFile } from 'fs/promises';
+import { chmod, mkdir, readFile, copyFile } from 'fs/promises';
 import { dirname, resolve } from 'path';
 import { existsSync } from 'fs';
+import {
+	acquireDatabaseLock,
+	atomicWriteDatabase,
+	releaseDatabaseLock,
+	writeWithOneRetry
+} from './db-file.js';
+
+// Scripts import this module directly and do not load config.ts. Do not override
+// a DATABASE_PATH the caller already set (tests do that before importing).
+loadEnv({ quiet: true });
 
 const DATABASE_PATH = resolve(process.env.DATABASE_PATH || './data/accounting.db');
 
 // Ensure data directory exists
 await mkdir(dirname(DATABASE_PATH), { recursive: true });
+
+// One live process per database file. A second start (update script, a restart
+// that loses the port race, another PM2 copy) must not load and overwrite it.
+process.on('exit', () => {
+	try {
+		releaseDatabaseLock(DATABASE_PATH);
+	} catch {
+		/* the process is already exiting */
+	}
+});
+try {
+	acquireDatabaseLock(DATABASE_PATH);
+} catch (error) {
+	console.error(error instanceof Error ? error.message : error);
+	process.exit(1);
+}
+if (process.env.NODE_ENV !== 'test') {
+	console.log(`✓ Database lock held by pid ${process.pid} (${DATABASE_PATH}.lock)`);
+}
 
 // Initialize SQL.js
 const SQL = await initSqlJs();
@@ -46,8 +76,16 @@ export const db = drizzle(sqlite, { schema });
 // ========================================
 
 /**
- * One writer at a time. Nested calls (save inside a transaction) run inline.
- * Concurrent requests wait, so a transaction cannot be saved halfway by autosave.
+ * One in-process writer at a time. Nested calls (save inside a transaction) run inline.
+ * Concurrent requests wait, so autosave cannot persist a transaction halfway.
+ *
+ * Every in-process save goes through here:
+ * - saveDatabase (request handlers, autosave, shutdown, startup)
+ * - withTransaction (commits, then persists)
+ * - backupDatabaseFile (copies the file only after any in-flight save finishes)
+ * getDatabaseSize() exports memory and does not write. The nightly backup copies
+ * the file after saveDatabase(). migrateMoneyUnits() persists only during this
+ * startup, before listen(), using the same atomic replace.
  */
 let writeDepth = 0;
 let writeTail: Promise<void> = Promise.resolve();
@@ -70,21 +108,51 @@ function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
 	});
 }
 
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 async function writeDatabaseFile(): Promise<void> {
 	const data = sqlite.export();
-	const tmp = `${DATABASE_PATH}.tmp`;
-	await writeFile(tmp, data);
-	const handle = await open(tmp, 'r+');
-	try {
-		await handle.sync();
-	} finally {
-		await handle.close();
-	}
-	await rename(tmp, DATABASE_PATH);
-	await chmod(DATABASE_PATH, 0o600);
+	await atomicWriteDatabase(DATABASE_PATH, data);
 	if (process.env.DEBUG_DB === '1') {
 		console.log(`[${new Date().toISOString()}] Saved database (${data.byteLength} bytes)`);
 	}
+}
+
+/**
+ * Persist the in-memory database. Retries the file write once.
+ * After a SQL commit, a second failure is logged and swallowed: the rows are
+ * already committed, and a 500 would tell the client to retry a posting that
+ * succeeded. Autosave tries the file again.
+ */
+async function persistDatabaseFile(afterCommit: boolean): Promise<void> {
+	const result = await writeWithOneRetry(
+		() => writeDatabaseFile(),
+		(error) => {
+			console.error(
+				`[${new Date().toISOString()}] Database file write failed (${errorText(error)}). Retrying the file write once.`
+			);
+		}
+	);
+	if (result.ok) {
+		if (result.retried) {
+			console.error(`[${new Date().toISOString()}] Database file write succeeded on retry.`);
+		}
+		return;
+	}
+	const first = errorText(result.firstError);
+	const second = errorText(result.retryError);
+	if (afterCommit) {
+		console.error(
+			`[${new Date().toISOString()}] SQL commit succeeded but saving ${DATABASE_PATH} failed after one retry (${second}). The changes were NOT rolled back and remain in memory. This request succeeds so the client is not told that nothing was saved. The next save will try again. First error: ${first}`
+		);
+		return;
+	}
+	console.error(
+		`[${new Date().toISOString()}] Database file write failed after one retry (${second}). First error: ${first}`
+	);
+	throw result.retryError instanceof Error ? result.retryError : new Error(second);
 }
 
 /**
@@ -93,7 +161,7 @@ async function writeDatabaseFile(): Promise<void> {
  */
 export async function saveDatabase(): Promise<void> {
 	if (writeDepth > 0) return;
-	await runExclusive(() => writeDatabaseFile());
+	await runExclusive(() => persistDatabaseFile(false));
 }
 
 /** Run several statements as one SQLite transaction and persist only on success. */
@@ -103,7 +171,7 @@ export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
 		try {
 			const result = await fn();
 			sqlite.run('COMMIT');
-			await writeDatabaseFile();
+			await persistDatabaseFile(true);
 			return result;
 		} catch (error) {
 			try {
@@ -117,13 +185,15 @@ export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export async function backupDatabaseFile(reason: string): Promise<string | null> {
-	if (!existsSync(DATABASE_PATH)) return null;
-	const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-	const dest = `${DATABASE_PATH}.${reason}-${stamp}.bak`;
-	await copyFile(DATABASE_PATH, dest);
-	await chmod(dest, 0o600);
-	console.log(`✓ Database backup written to ${dest}`);
-	return dest;
+	return runExclusive(async () => {
+		if (!existsSync(DATABASE_PATH)) return null;
+		const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+		const dest = `${DATABASE_PATH}.${reason}-${stamp}.bak`;
+		await copyFile(DATABASE_PATH, dest);
+		await chmod(dest, 0o600);
+		console.log(`✓ Database backup written to ${dest}`);
+		return dest;
+	});
 }
 
 /**
@@ -178,24 +248,13 @@ export function stopAutoSave() {
 	}
 }
 
-// Only start auto-save if not running as a script (migration, seed, etc.)
+// Only start auto-save if not running as a script (migration, seed, etc.).
+// Shutdown itself lives in the server entrypoint so a second SIGINT handler
+// cannot exit before this save finishes. The lock is released on `exit`.
 const isScript = process.argv[1]?.includes('scripts');
 const isTest = process.env.NODE_ENV === 'test';
 if (!isScript && !isTest) {
 	startAutoSave();
-
-	// Save on process exit
-	process.on('SIGINT', async () => {
-		clearInterval(saveTimer);
-		await closeDatabase();
-		process.exit(0);
-	});
-
-	process.on('SIGTERM', async () => {
-		clearInterval(saveTimer);
-		await closeDatabase();
-		process.exit(0);
-	});
 }
 
 // ========================================

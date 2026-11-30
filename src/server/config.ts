@@ -1,4 +1,5 @@
 import { config } from 'dotenv';
+import { resolveNasFolder, resolveNasMountPoint } from './services/nas-mount.js';
 
 // Load environment variables
 config();
@@ -28,7 +29,10 @@ export const CONFIG = {
 	BACKUP_CRON: process.env.BACKUP_CRON || '0 2 * * *',
 	BACKUP_NAS_HOST: process.env.BACKUP_NAS_HOST || '192.168.1.30',
 	BACKUP_NAS_SHARE: process.env.BACKUP_NAS_SHARE || 'backup',
-	BACKUP_NAS_FOLDER: process.env.BACKUP_NAS_FOLDER || 'accounting-backups',
+	// Distinct per copy when unset. Set this explicitly to keep a folder you already use.
+	BACKUP_NAS_FOLDER: resolveNasFolder(process.env, process.cwd()),
+	// Optional. Default is /mnt/nas_backup-<instance>, never the shared /mnt/nas_backup.
+	BACKUP_NAS_MOUNT_POINT: resolveNasMountPoint(process.env, process.cwd()),
 	BACKUP_NAS_USERNAME: process.env.BACKUP_NAS_USERNAME || '',
 	BACKUP_NAS_PASSWORD: process.env.BACKUP_NAS_PASSWORD || '',
 	BACKUP_RETENTION_DAYS: parseInt(process.env.BACKUP_RETENTION_DAYS || '30', 10),
