@@ -4,12 +4,13 @@ import { migrate as runDrizzleMigrations } from 'drizzle-orm/sql-js/migrator';
 import { migrateMoneyUnits } from './money-migration.js';
 import { drizzle } from 'drizzle-orm/sql-js';
 import * as schema from './schema.js';
-import { chmod, mkdir, readFile, copyFile } from 'fs/promises';
+import { chmod, copyFile, mkdir, readFile, stat } from 'fs/promises';
 import { dirname, resolve } from 'path';
 import { existsSync } from 'fs';
 import {
 	acquireDatabaseLock,
 	atomicWriteDatabase,
+	databaseSnapshotHash,
 	releaseDatabaseLock,
 	writeWithOneRetry
 } from './db-file.js';
@@ -86,6 +87,10 @@ export const db = drizzle(sqlite, { schema });
  * getDatabaseSize() exports memory and does not write. The nightly backup copies
  * the file after saveDatabase(). migrateMoneyUnits() persists only during this
  * startup, before listen(), using the same atomic replace.
+ *
+ * A save whose exported bytes match the last successful write leaves the file
+ * alone when that file is still present and the same size. The hash is stored
+ * only after the atomic replace returns, so a failed write is tried again.
  */
 let writeDepth = 0;
 let writeTail: Promise<void> = Promise.resolve();
@@ -112,12 +117,36 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** Off unless DEBUG_DB=1. Routine saves must not fill PM2 stdout. */
+function dbDebug(message: string): void {
+	if (process.env.DEBUG_DB === '1') {
+		console.log(`[${new Date().toISOString()}] ${message}`);
+	}
+}
+
+/** Hash of the last snapshot that atomicWriteDatabase finished writing. */
+let lastPersistedHash: string | null = null;
+
+async function snapshotAlreadyOnDisk(data: Uint8Array, hash: string): Promise<boolean> {
+	if (lastPersistedHash !== hash) return false;
+	try {
+		const info = await stat(DATABASE_PATH);
+		return info.isFile() && info.size === data.byteLength;
+	} catch {
+		return false;
+	}
+}
+
 async function writeDatabaseFile(): Promise<void> {
 	const data = sqlite.export();
-	await atomicWriteDatabase(DATABASE_PATH, data);
-	if (process.env.DEBUG_DB === '1') {
-		console.log(`[${new Date().toISOString()}] Saved database (${data.byteLength} bytes)`);
+	const hash = databaseSnapshotHash(data);
+	if (await snapshotAlreadyOnDisk(data, hash)) {
+		dbDebug(`Database unchanged (${data.byteLength} bytes); skipped disk write`);
+		return;
 	}
+	await atomicWriteDatabase(DATABASE_PATH, data);
+	lastPersistedHash = hash;
+	dbDebug(`Saved database (${data.byteLength} bytes)`);
 }
 
 /**
@@ -230,7 +259,8 @@ export async function closeDatabase(): Promise<void> {
 	sqlite.close();
 }
 
-// Auto-save database every 5 seconds (in-memory changes persist)
+// Every 5 seconds, write the in-memory database when its snapshot differs from
+// the last successful write. An unchanged tick does not rewrite the file or log.
 let saveTimer: NodeJS.Timeout;
 function startAutoSave() {
 	saveTimer = setInterval(async () => {

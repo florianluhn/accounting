@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import {
 	chmodSync,
 	closeSync,
@@ -14,6 +14,11 @@ import {
 import { chmod, open, rename, unlink } from 'fs/promises';
 
 const heldLocks = new Set<string>();
+
+/** Identity of one exported database image. Equal hashes mean the same bytes. */
+export function databaseSnapshotHash(data: Uint8Array): string {
+	return createHash('sha256').update(data).digest('hex');
+}
 
 export function databaseLockPath(databasePath: string): string {
 	return `${databasePath}.lock`;

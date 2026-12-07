@@ -8,6 +8,7 @@ import {
 	acquireDatabaseLock,
 	atomicWriteDatabase,
 	atomicWriteDatabaseSync,
+	databaseSnapshotHash,
 	databaseTempPath,
 	readLockPid,
 	releaseDatabaseLock,
@@ -26,6 +27,12 @@ import {
 function tempDir(name: string): string {
 	return mkdtempSync(join(tmpdir(), name));
 }
+
+test('database snapshot hash matches identical bytes only', () => {
+	const first = databaseSnapshotHash(Buffer.from('same-bytes'));
+	assert.equal(databaseSnapshotHash(Buffer.from('same-bytes')), first);
+	assert.notEqual(databaseSnapshotHash(Buffer.from('other-bytes')), first);
+});
 
 test('database temp names differ for every write', () => {
 	const first = databaseTempPath('/tmp/accounting.db');

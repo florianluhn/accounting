@@ -601,7 +601,9 @@ This creates the SQLite database with all necessary tables and populates it with
 - USD currency as the default
 - Empty chart of accounts ready for customization
 
-**Note**: The backend auto-saves the database every 5 seconds. If it's running while you seed the database, it may overwrite your changes with stale data. Always stop PM2 before running migrations or seed scripts.
+**Note**: The backend keeps the database in memory. It writes that snapshot after a change, on shutdown, and on a 5-second timer when the snapshot differs from the last successful write. An idle tick leaves the file untouched and writes nothing to the log. If the backend is running while you seed, a later save can overwrite the seed with the copy loaded at startup. Always stop PM2 before running migrations or seed scripts.
+
+Set `DEBUG_DB=1` in `.env` to log each save and each skipped tick (`Saved database` / `skipped disk write`). Leave it unset in production. Write failures still log either way. The lines that used to print on every tick (currency counts, page count, caller stack, "Write complete", "Verified file size") are not emitted.
 
 ### Step 6: Start Application with PM2
 
@@ -849,7 +851,7 @@ cp data/accounting-backup-YYYYMMDD.db data/accounting.db
 pm2 restart accounting-backend
 ```
 
-**Important**: Always stop the backend before modifying the database file directly. The backend keeps the database in memory and auto-saves every 5 seconds, which can overwrite manual changes.
+**Important**: Always stop the backend before modifying the database file directly. The backend keeps the database in memory, and the next save of a changed snapshot overwrites the file. An idle 5-second tick does not. `DEBUG_DB=1` logs those saves; leave it unset on the Pi so PM2 stdout stays small.
 
 ### Accessing from Mobile Devices
 
